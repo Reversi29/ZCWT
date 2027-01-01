@@ -77,4 +77,5 @@ ZCWT 是一个基于 Git 的各行业生产资料托管平台。
 | M1 | 仓库骨架与工具链 | CI 可跑，SPDX 头检查生效 |
 | M2 | 最小原型 | 圆柱样例：提取 → IR → 改半径 → 语义 diff → 提交 → 重放校验 |
 | M3 | 类型注册表落地 | Text / StructuredDoc / Image / TimeBasedMedia / Dataset 五个基础族可注册 |
+| M3.5 | 仓库层接入类型注册表 | 论文 / 数据集 / 时间线可按类型提交、facet 语义 diff、快照完整性校验 |
 | M4 | 平台能力 | 审阅、锁、权限、迁移导入 |

@@ -150,3 +150,28 @@ asset
 - `diff` 汇总所有可用 facet 的变更；不可用的 facet 记入 `degraded_facets`；全部不可用时退回内容级比较（`strategy: "content"`，变更类型 `content.changed`）。
 - facet 可选实现 `identity(model) -> dict`，返回领域身份（如 `doi`），由 `registry.identity()` 合并。
 - 类型只能引用已注册的父类型，因此注册阶段天然无环；自指或不存在的父类型直接拒绝。
+
+## 12. 实现对照（M3.5 仓库层接入）
+
+仓库层（`src/zcwt/core/repo.py`）现在支持两类资产，共用同一套 Git + CAS 存储：
+
+| 种类 | 工作区文件 | 提交入口 | diff 策略 |
+| --- | --- | --- | --- |
+| 配方资产 | `recipe.json` + `snapshot.zcwt` | `Repo.commit_asset()` | IR 语义 diff（`ir.diff`） |
+| 内容资产 | `meta.json` + `snapshot.zcwt` | `Repo.commit_content()` | 类型注册表 facet 语义 diff |
+
+内容资产约定：
+
+- `meta.json` 记录 `{type, facets, identity, lineage}`：`type` 为类型 id，`facets` 为该类型生效 facet，`identity` 由 `registry.identity()` 计算（`contentHash` 形如 `sha256:<hex>`，facet 提供领域身份时一并写入），`lineage` 为派生记录占位。
+- 内容入 CAS 后以内容哈希作为快照指针 `oid`；`Repo.registry` 默认 `default_registry()`，可在构造仓库时注入自定义注册表。
+- `Repo.diff()`：先按 `Repo.kind()` 判断种类；配方资产走 IR diff；内容资产从 CAS 读两版快照、按类型 `extract` 出模型后走 `registry.diff`。
+- 回退：任一侧 `extract` 返回 `None`（或 `registry.diff` 给出 `strategy: "content"`）时，按两版快照哈希做内容级比较，变更类型 `content.changed`，`degraded_facets` 列出该类型全部生效 facet。
+- 跨种类（配方 ↔ 内容）的两次提交之间，diff 退化为快照级 `content.changed`；同一资产的两种元数据文件互斥，切换时旧文件会被删除。
+- `Repo.verify()`：内容资产重读 CAS 并校验整份 sha256 与指针一致，返回 `kind="content"`；配方资产仍走重放校验，返回 `kind="recipe"`。
+- 命令行：`zcwt commit <file> --asset <id> --type <type_id> -m <msg>` 提交内容资产；`zcwt meta --asset <id> [rev]` 查看元数据；`zcwt diff` / `zcwt verify` 自动识别种类。
+
+| 内容 | 位置 |
+| --- | --- |
+| 仓库层类型感知（`kind` / `read_meta` / `commit_content` / facet diff / 快照校验） | `src/zcwt/core/repo.py` |
+| 内容资产端到端演示 | `scripts/demo_typed.py` |
+| 仓库层类型测试 | `tests/test_repo_typed.py` |

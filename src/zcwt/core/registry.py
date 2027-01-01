@@ -178,7 +178,7 @@ class TypeRegistry:
                 changes.extend(facet_changes)
 
         if not used:
-            return self._content_diff(before, after, effective, degraded)
+            return self._content_diff(type_id, before, after, effective, degraded)
 
         return {
             "strategy": "facet",
@@ -202,6 +202,7 @@ class TypeRegistry:
 
     @staticmethod
     def _content_diff(
+        type_id: str,
         before: dict[str, Any] | None,
         after: dict[str, Any] | None,
         effective: tuple[str, ...],
@@ -214,7 +215,7 @@ class TypeRegistry:
             changes.append({"kind": "content.changed", "before": h_before, "after": h_after})
         return {
             "strategy": "content",
-            "type": None,
+            "type": type_id,
             "facets": [],
             "degraded_facets": degraded or list(effective),
             "changes": changes,

@@ -6,10 +6,12 @@
 
 ```sh
 make check                                    # SPDX 文件头检查 + 测试
-make demo                                     # 圆柱端到端演示（提取 → IR → 提交 → 改半径 → diff → 校验）
+make demo                                     # 圆柱 + 论文端到端演示
 python3 -m zcwt.cli types                     # 列出内置类型
 python3 -m zcwt.cli types show paper          # 查看类型详情
 python3 -m zcwt.cli ir validate <ir.json>     # 校验一份配方 IR
+python3 -m zcwt.cli commit <file> --asset <id> --type paper -m "v1"   # 按类型提交内容资产
+python3 -m zcwt.cli meta --asset <id>         # 查看类型与身份元数据
 ```
 
 | 路径 | 内容 |

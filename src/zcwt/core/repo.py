@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""本地仓库：Git 存配方与指针，CAS 存快照。
+"""本地仓库：Git 存配方、元数据与指针，CAS 存快照。
 
 仓库工作区布局：
     assets/<asset_id>/recipe.json    配方 IR（文本，可 diff）
+    assets/<asset_id>/meta.json      类型元数据（type / facets / identity / lineage）
     assets/<asset_id>/snapshot.zcwt  快照指针（version / oid / size）
     .zcwt/cas/                       本地 CAS（被 .gitignore 忽略）
+
+资产分两种：
+- 配方资产（commit_asset）：recipe.json + snapshot.zcwt，diff 走 IR 语义 diff；
+- 内容资产（commit_content）：meta.json + snapshot.zcwt，diff 走类型注册表的 facet 语义 diff。
 """
 
 from __future__ import annotations
@@ -17,8 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from zcwt.core.cas import CasStore
-from zcwt.core.replay import replay
+from zcwt.core.cas import CasStore, CorruptBlobError
+from zcwt.core.registry import TypeRegistry, default_registry
+from zcwt.core.replay import rebuild_hash, replay
 from zcwt.ir.diff import diff_documents
 from zcwt.ir.validate import ValidationError, validate_document
 from zcwt.sdk.kernel import Kernel
@@ -38,6 +44,8 @@ class CommitInfo:
     message: str
     asset: str | None = None
     rebuild_hash: str | None = None
+    content_hash: str | None = None
+    type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,7 @@ class VerifyResult:
     stored_hash: str
     degraded: tuple[str, ...] = ()
     unresolved: tuple[str, ...] = ()
+    kind: str = "recipe"
 
 
 def _git(root: Path, *args: str) -> str:
@@ -60,17 +69,23 @@ def _git(root: Path, *args: str) -> str:
     return proc.stdout
 
 
+def _git_ok(root: Path, *args: str) -> bool:
+    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    return proc.returncode == 0
+
+
 class Repo:
     """一个本地 ZCWT 仓库（底层是一个普通 Git 仓库）。"""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, registry: TypeRegistry | None = None) -> None:
         self.root = Path(root).resolve()
         if not (self.root / ".git").exists():
             raise RepoError(f"{self.root} 不是 ZCWT 仓库（缺少 .git）")
         self.cas = CasStore(self.root / ".zcwt" / "cas")
+        self.registry = registry if registry is not None else default_registry()
 
     @classmethod
-    def init(cls, root: str | Path) -> "Repo":
+    def init(cls, root: str | Path, registry: TypeRegistry | None = None) -> "Repo":
         path = Path(root).resolve()
         path.mkdir(parents=True, exist_ok=True)
         _git(path, "init", "-q")
@@ -78,9 +93,23 @@ class Repo:
         if not gitignore.exists():
             gitignore.write_text(".zcwt/\n", encoding="utf-8")
         (path / ".zcwt" / "cas").mkdir(parents=True, exist_ok=True)
-        return cls(path)
+        return cls(path, registry=registry)
 
     # ---- 写 ----
+
+    @staticmethod
+    def _write_pointer(asset_dir: Path, oid: str, size: int) -> None:
+        (asset_dir / "snapshot.zcwt").write_text(
+            f"version {POINTER_VERSION}\noid {oid}\nsize {size}\n",
+            encoding="utf-8",
+        )
+
+    def _commit(self, asset_id: str, message: str) -> str:
+        _git(self.root, "add", "-A", "assets")
+        if not _git(self.root, "status", "--porcelain", "--", "assets").strip():
+            raise RepoError("没有变更可提交")
+        _git(self.root, *_IDENTITY, "commit", "-q", "-m", message)
+        return _git(self.root, "rev-parse", "HEAD").strip()
 
     def commit_asset(self, asset_id: str, recipe: dict[str, Any], kernel: Kernel, message: str) -> CommitInfo:
         """重放配方 → 快照入 CAS → 配方与指针写入工作区 → git commit。"""
@@ -99,17 +128,48 @@ class Repo:
         (asset_dir / "recipe.json").write_text(
             json.dumps(recipe, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
-        (asset_dir / "snapshot.zcwt").write_text(
-            f"version {POINTER_VERSION}\noid {result.rebuild_hash}\nsize {blob.size}\n",
-            encoding="utf-8",
-        )
+        self._write_pointer(asset_dir, result.rebuild_hash, blob.size)
+        stale = asset_dir / "meta.json"
+        if stale.exists():
+            stale.unlink()
 
-        _git(self.root, "add", "-A", "assets")
-        if not _git(self.root, "status", "--porcelain", "--", "assets").strip():
-            raise RepoError("没有变更可提交")
-        _git(self.root, *_IDENTITY, "commit", "-q", "-m", message)
-        sha = _git(self.root, "rev-parse", "HEAD").strip()
+        sha = self._commit(asset_id, message)
         return CommitInfo(sha=sha, message=message, asset=asset_id, rebuild_hash=result.rebuild_hash)
+
+    def commit_content(self, asset_id: str, data: bytes, type_id: str, message: str) -> CommitInfo:
+        """按类型提交原始内容：内容入 CAS，meta 记录类型与身份，diff 走类型注册表。"""
+        if not ASSET_ID_RE.match(asset_id):
+            raise RepoError(f"asset id 不合法：{asset_id!r}")
+        self.registry.get(type_id)  # 未知类型由注册表抛 RegistryError
+
+        blob = self.cas.put_bytes(data)
+        content_hash = rebuild_hash(data)
+        model = self.registry.extract(type_id, data)
+        meta = {
+            "type": type_id,
+            "facets": list(self.registry.effective_facets(type_id)),
+            "identity": self.registry.identity(type_id, model, content_hash),
+            "lineage": [],
+        }
+
+        asset_dir = self.root / "assets" / asset_id
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        (asset_dir / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        self._write_pointer(asset_dir, content_hash, blob.size)
+        stale = asset_dir / "recipe.json"
+        if stale.exists():
+            stale.unlink()
+
+        sha = self._commit(asset_id, message)
+        return CommitInfo(
+            sha=sha,
+            message=message,
+            asset=asset_id,
+            content_hash=content_hash,
+            type=type_id,
+        )
 
     # ---- 读 ----
 
@@ -129,8 +189,30 @@ class Repo:
             infos.append(CommitInfo(sha=sha, message=message, asset=asset_id))
         return infos
 
+    def _require_rev(self, rev: str) -> None:
+        if not _git_ok(self.root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"):
+            raise RepoError(f"未知版本：{rev}")
+
+    def _has_path(self, rev: str, relpath: str) -> bool:
+        return _git_ok(self.root, "cat-file", "-e", f"{rev}:{relpath}")
+
+    def kind(self, asset_id: str, rev: str = "HEAD") -> str:
+        """资产种类：recipe（配方）或 content（按类型提交的内容）。"""
+        if self._has_path(rev, f"assets/{asset_id}/recipe.json"):
+            return "recipe"
+        if self._has_path(rev, f"assets/{asset_id}/meta.json"):
+            return "content"
+        raise RepoError(f"资产 {asset_id} 在 {rev} 不存在，或没有配方/元数据")
+
     def read_recipe(self, asset_id: str, rev: str = "HEAD") -> dict[str, Any]:
         text = _git(self.root, "show", f"{rev}:assets/{asset_id}/recipe.json")
+        return json.loads(text)
+
+    def read_meta(self, asset_id: str, rev: str = "HEAD") -> dict[str, Any] | None:
+        """读取内容资产的类型元数据；配方资产返回 None。"""
+        if not self._has_path(rev, f"assets/{asset_id}/meta.json"):
+            return None
+        text = _git(self.root, "show", f"{rev}:assets/{asset_id}/meta.json")
         return json.loads(text)
 
     def read_pointer(self, asset_id: str, rev: str = "HEAD") -> dict[str, str]:
@@ -149,9 +231,22 @@ class Repo:
     # ---- 比较与校验 ----
 
     def diff(self, asset_id: str, rev_a: str = "HEAD~1", rev_b: str = "HEAD") -> dict[str, Any]:
-        before = self.read_recipe(asset_id, rev_a)
-        after = self.read_recipe(asset_id, rev_b)
-        result = diff_documents(before, after)
+        self._require_rev(rev_a)
+        self._require_rev(rev_b)
+        kind_a = self.kind(asset_id, rev_a)
+        kind_b = self.kind(asset_id, rev_b)
+
+        if kind_a != kind_b:
+            # 配方资产与内容资产之间切换：退化为快照级比较
+            result = self._diff_by_snapshot(asset_id, rev_a, rev_b)
+        elif kind_b == "recipe":
+            result = diff_documents(
+                self.read_recipe(asset_id, rev_a),
+                self.read_recipe(asset_id, rev_b),
+            )
+        else:
+            result = self._diff_content(asset_id, rev_a, rev_b)
+
         ptr_a = self.read_pointer(asset_id, rev_a)
         ptr_b = self.read_pointer(asset_id, rev_b)
         result["revs"] = {"from": rev_a, "to": rev_b}
@@ -162,7 +257,76 @@ class Repo:
         }
         return result
 
-    def verify(self, asset_id: str, rev: str, kernel: Kernel) -> VerifyResult:
+    def _diff_by_snapshot(
+        self,
+        asset_id: str,
+        rev_a: str,
+        rev_b: str,
+        type_id: str | None = None,
+        degraded: tuple[str, ...] | list[str] = (),
+    ) -> dict[str, Any]:
+        """内容级比较：只比较两版快照的内容哈希。"""
+        oid_a = self.read_pointer(asset_id, rev_a).get("oid")
+        oid_b = self.read_pointer(asset_id, rev_b).get("oid")
+        changes: list[dict[str, Any]] = []
+        if oid_a != oid_b:
+            changes.append({"kind": "content.changed", "before": oid_a, "after": oid_b})
+        return {
+            "strategy": "content",
+            "type": type_id,
+            "facets": [],
+            "degraded_facets": list(degraded),
+            "changes": changes,
+            "summary": {"total": len(changes)},
+        }
+
+    def _diff_content(self, asset_id: str, rev_a: str, rev_b: str) -> dict[str, Any]:
+        meta_a = self.read_meta(asset_id, rev_a)
+        meta_b = self.read_meta(asset_id, rev_b)
+        meta = meta_b or meta_a
+        if meta is None:
+            raise RepoError(f"资产 {asset_id} 缺少类型元数据")
+        type_id = meta["type"]
+
+        data_a = self.read_snapshot(asset_id, rev_a)
+        data_b = self.read_snapshot(asset_id, rev_b)
+        model_a = self.registry.extract(type_id, data_a)
+        model_b = self.registry.extract(type_id, data_b)
+
+        if model_a is not None and model_b is not None:
+            result = self.registry.diff(type_id, model_a, model_b)
+            if result["strategy"] == "content":
+                result = self._diff_by_snapshot(
+                    asset_id, rev_a, rev_b, type_id, self.registry.effective_facets(type_id)
+                )
+        else:
+            # 任一侧没有可用语义模型：快照兜底
+            result = self._diff_by_snapshot(
+                asset_id, rev_a, rev_b, type_id, self.registry.effective_facets(type_id)
+            )
+
+        if meta_a is not None and meta_a.get("type") != type_id:
+            result["changes"].insert(
+                0, {"kind": "type.changed", "before": meta_a.get("type"), "after": type_id}
+            )
+            result["summary"]["total"] = len(result["changes"])
+        return result
+
+    def verify(self, asset_id: str, rev: str, kernel: Kernel | None = None) -> VerifyResult:
+        self._require_rev(rev)
+        kind = self.kind(asset_id, rev)
+        if kind == "content":
+            pointer = self.read_pointer(asset_id, rev)
+            stored = pointer.get("oid", "")
+            try:
+                data = self.read_snapshot(asset_id, rev)
+            except (FileNotFoundError, CorruptBlobError):
+                return VerifyResult(ok=False, rebuild_hash="", stored_hash=stored, kind="content")
+            digest = rebuild_hash(data)
+            return VerifyResult(ok=digest == stored, rebuild_hash=digest, stored_hash=stored, kind="content")
+
+        if kernel is None:
+            raise RepoError("配方资产校验需要内核")
         recipe = self.read_recipe(asset_id, rev)
         pointer = self.read_pointer(asset_id, rev)
         result = replay(recipe, kernel)
@@ -173,4 +337,5 @@ class Repo:
             stored_hash=stored,
             degraded=result.degraded,
             unresolved=result.unresolved,
+            kind="recipe",
         )

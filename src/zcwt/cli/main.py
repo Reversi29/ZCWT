@@ -54,7 +54,16 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 def _cmd_commit(args: argparse.Namespace) -> int:
     repo = Repo(args.repo)
-    info = repo.commit_asset(args.asset, _load_json(args.recipe), CylinderKernel(), args.message)
+    if args.type:
+        try:
+            data = Path(args.file).read_bytes()
+        except OSError as exc:
+            raise RepoError(f"无法读取 {args.file}：{exc}") from exc
+        info = repo.commit_content(args.asset, data, args.type, args.message)
+        print(f"commit: {info.sha[:12]}  asset: {info.asset}  type: {info.type}")
+        print(f"content_hash: {info.content_hash}")
+        return 0
+    info = repo.commit_asset(args.asset, _load_json(args.file), CylinderKernel(), args.message)
     print(f"commit: {info.sha[:12]}  asset: {info.asset}")
     print(f"rebuild_hash: {info.rebuild_hash}")
     return 0
@@ -91,13 +100,30 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     print(f"rebuild_hash: {result.rebuild_hash}")
     print(f"stored_hash : {result.stored_hash}")
     if result.ok:
-        print("ok: 重放结果与提交一致")
+        if result.kind == "content":
+            print("ok: 快照完整，与提交一致")
+        else:
+            print("ok: 重放结果与提交一致")
         return 0
+    if result.kind == "content":
+        print("failed: 快照缺失、损坏或与指针不一致")
+        return 1
     if result.unresolved:
         print(f"drift: unresolved 节点 {list(result.unresolved)}")
     else:
         print("drift: 重放结果与提交不一致（配方漂移）")
     return 1
+
+
+def _cmd_meta(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    kind = repo.kind(args.asset, args.rev)
+    if kind == "content":
+        info = repo.read_meta(args.asset, args.rev)
+    else:
+        info = {"kind": "recipe", "snapshot": repo.read_pointer(args.asset, args.rev)}
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
 
 
 def _cmd_cas_stats(args: argparse.Namespace) -> int:
@@ -149,9 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
     replay_p.add_argument("--out", help="把重建结果写到文件")
     replay_p.set_defaults(func=_cmd_replay)
 
-    commit_p = sub.add_parser("commit", help="重放并提交资产")
-    commit_p.add_argument("recipe")
+    commit_p = sub.add_parser("commit", help="提交资产：配方 IR，或按 --type 提交原始文件")
+    commit_p.add_argument("file", metavar="FILE", help="配方 IR（无 --type）或原始文件（有 --type）")
     commit_p.add_argument("--asset", required=True)
+    commit_p.add_argument("--type", dest="type", help="资产类型（如 paper / dataset / video），给出时按内容资产提交")
     commit_p.add_argument("-m", "--message", required=True)
     commit_p.set_defaults(func=_cmd_commit)
 
@@ -164,10 +191,15 @@ def build_parser() -> argparse.ArgumentParser:
     diff_p.add_argument("revs", nargs="*", metavar="REV")
     diff_p.set_defaults(func=_cmd_diff)
 
-    verify_p = sub.add_parser("verify", help="重放校验")
+    verify_p = sub.add_parser("verify", help="校验资产（配方重放 / 快照完整性）")
     verify_p.add_argument("--asset", required=True)
     verify_p.add_argument("rev", nargs="?", default="HEAD")
     verify_p.set_defaults(func=_cmd_verify)
+
+    meta_p = sub.add_parser("meta", help="查看资产元数据（类型、facet、身份）")
+    meta_p.add_argument("--asset", required=True)
+    meta_p.add_argument("rev", nargs="?", default="HEAD")
+    meta_p.set_defaults(func=_cmd_meta)
 
     cas_p = sub.add_parser("cas", help="CAS 工具")
     cas_sub = cas_p.add_subparsers(dest="cas_command")
