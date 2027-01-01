@@ -1,0 +1,159 @@
+# 配方 IR 规范
+
+> 状态：v0.1 草案 · `irVersion: "0.1"` · 以 CC-BY-4.0 授权
+
+## 1. 目标
+
+配方 IR 是 ZCWT 的核心资产：一个**可读、可 diff、可重放、可扩展**的中间表示，用来描述"这个资产是怎么做出来的"。
+
+设计约束：
+
+1. **可读**：纯文本（JSON），人眼能看懂，Git 能逐行 diff。
+2. **可重放**：给定 IR 与内核版本，能确定性地重建结果。
+3. **可扩展**：不认识的东西原样保留，不允许丢弃或近似。
+4. **稳定**：核心算子集小而稳，方言靠扩展区表达。
+
+## 2. 文档结构
+
+```json
+{
+  "irVersion": "0.1",
+  "asset": { "id": "cyl-001", "name": "法兰毛坯", "units": "mm" },
+  "parameters": [],
+  "nodes": [],
+  "output": "n2",
+  "extensions": {}
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `irVersion` | 规范版本，语义化版本号；主版本不同则不保证兼容 |
+| `asset.id` | 资产标识，同一资产跨提交保持不变 |
+| `asset.units` | 默认单位，缺省 `mm`；长度类参数不得省略单位 |
+| `parameters` | 具名参数，可被节点以 `@name` 引用 |
+| `nodes` | 节点列表，构成一张有向无环图（DAG），**不是线性序列** |
+| `output` | 输出节点 id（或输出节点数组） |
+| `extensions` | 方言扩展区，键为命名空间，见第 5 节 |
+
+## 3. 节点模型
+
+```json
+{
+  "id": "n2",
+  "op": "feature.extrude",
+  "inputs": ["n1"],
+  "params": { "depth": 20, "direction": "+Z" },
+  "meta": { "source": "freecad", "label": "拉伸" }
+}
+```
+
+- `id`：**持久 ID**，由创建方分配（建议 ULID），一旦分配不得修改；重命名、改参数都保留原 id。id 不得由内容哈希派生。
+- `op`：算子名，见第 4 节；方言算子以 `vendor.` 开头。
+- `inputs`：上游节点 id 列表。
+- `params`：算子参数，字面量或 `@param` 引用。
+- `meta.source`：来源软件；`meta.label`：人可读标签。
+
+## 4. 核心算子集（v0.1）
+
+核心集刻意保持小，目标是覆盖绝大多数参数化零件。
+
+| 类别 | 算子 | 说明 |
+| --- | --- | --- |
+| 草图 | `sketch.circle` `sketch.rectangle` `sketch.line` `sketch.arc` | 2D 轮廓图元 |
+| 草图 | `sketch.constraint` | 约束（尺寸、相切、平行等） |
+| 特征 | `feature.extrude` `feature.revolve` | 拉伸、旋转 |
+| 特征 | `feature.sweep` `feature.loft` | 扫掠、放样 |
+| 特征 | `feature.fillet` `feature.chamfer` `feature.shell` | 圆角、倒角、抽壳 |
+| 布尔 | `bool.union` `bool.cut` `bool.intersect` | 并、差、交 |
+| 阵列 | `pattern.linear` `pattern.polar` `pattern.mirror` | 线性、环形、镜像 |
+| 装配 | `transform` `assembly.instance` `assembly.mate` | 变换、实例、配合 |
+| 参数 | `param.set` `param.expression` | 参数赋值与表达式 |
+
+语义约定：
+
+- 核心算子只保证 **B-rep 精确几何**语义；网格类资产走独立算子族，不混用。
+- 每个算子必须带能力声明（capability），重放内核不支持时不得静默降级。
+
+## 5. 方言扩展区
+
+- 方言算子命名：`vendor.<vendor>.<name>`，例如 `vendor.solidworks.importedBody`。
+- 适配器遇到映射不了的算子，**原样保留**为不透明节点，放入 `extensions.<vendor>`，并保留原始参数。
+- 重放时：内核认识则执行；不认识则跳过并在结果中标记 `degraded`，不得报错中断。
+- 目标是先做到**往返无损**（原样进、原样出），再逐步提高语义覆盖率。
+
+## 6. 持久 ID 与重绑定
+
+跨软件重放时，面/边/顶点会重新编号，因此节点引用几何元素时不得使用裸序号，必须带绑定提示：
+
+```json
+{
+  "op": "feature.fillet",
+  "inputs": ["n2"],
+  "params": { "radius": 2 },
+  "refs": [
+    { "kind": "edge", "hint": { "geometricSignature": "circle-r10-z20", "index": 0 } }
+  ]
+}
+```
+
+重放器按 `hint` 在重建后的拓扑中重新绑定；绑定失败则该节点标记为 `unresolved`，提交被判为漂移。
+
+## 7. 参数与表达式
+
+- 参数引用语法：`@name`，可出现在 `params` 任意值位置。
+- 表达式仅支持四则运算、括号与 `@name` 引用，例如 `"@H * 2 + 5"`。
+- 单位随 `asset.units`，角度统一用度。
+
+## 8. 差异语义
+
+diff 以**节点**为单位，输出结构：
+
+```json
+{
+  "from": "a1b2c3d",
+  "to": "e4f5g6h",
+  "changes": [
+    { "kind": "param.changed", "node": "n1", "param": "radius", "before": 10, "after": 12 }
+  ],
+  "summary": { "added": 0, "removed": 0, "changed": 1 }
+}
+```
+
+变更类型：`node.added`、`node.removed`、`param.changed`、`ref.changed`、`vendor.opaque.changed`。
+
+合并：节点 id 相同且改动不冲突时自动合并；同一节点同一参数两侧都改则报冲突，冲突粒度是"节点 + 参数"。
+
+## 9. 示例：圆柱
+
+基线（半径 10、高 20）：
+
+```json
+{
+  "irVersion": "0.1",
+  "asset": { "id": "cyl-001", "name": "圆柱", "units": "mm" },
+  "nodes": [
+    { "id": "n1", "op": "sketch.circle", "inputs": [], "params": { "center": [0, 0], "radius": 10 }, "meta": { "label": "底圆" } },
+    { "id": "n2", "op": "feature.extrude", "inputs": ["n1"], "params": { "depth": 20, "direction": "+Z" }, "meta": { "label": "拉伸" } }
+  ],
+  "output": "n2"
+}
+```
+
+把半径改为 12 之后，语义 diff 只有一行：
+
+```json
+{ "kind": "param.changed", "node": "n1", "param": "radius", "before": 10, "after": 12 }
+```
+
+## 10. 版本策略
+
+- `irVersion` 语义化：新增可选字段为 minor，删除/改义为 major。
+- 适配器与 IR 解耦：`solidworks-adapter v3` 配 `IR v0.1`，软件升级只换适配器。
+- 0.x 阶段不承诺兼容，1.0 起冻结核心算子集。
+
+## 11. 开放问题
+
+- 拓扑命名的通用方案（当前只给了绑定提示的雏形）。
+- 网格类资产的算子族设计。
+- 重放内核能力声明的标准格式。
