@@ -4,6 +4,8 @@
 
 ## 许可
 
+Copyright (C) 2026 ZCWT
+
 本仓库按组件分层授权，详见 `LICENSES/README.md`：
 
 - 平台核心：AGPL-3.0-or-later（根目录 `LICENSE`）
