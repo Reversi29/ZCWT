@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from zcwt.core.permissions import PermissionDenied, ROLES
 from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewError, ReviewManager
+from zcwt.core.sync import FetchResult, PullResult, PushResult, SyncError, fetch, gc, pull, push
 from zcwt.drivers.cylinder import CylinderDriver
 from zcwt.drivers.freecad import FreeCADDriver
 from zcwt.core.replay import replay
@@ -301,6 +303,82 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cas_remote(args: argparse.Namespace) -> str:
+    remote = args.cas or os.environ.get("ZCWT_CAS_REMOTE") or ""
+    if not remote:
+        raise SyncError("需要指定 CAS 远端：--cas <目录> 或环境变量 ZCWT_CAS_REMOTE")
+    return remote
+
+
+def _report_transfer(label: str, stats: Any, git_output: str = "") -> None:
+    print(
+        f"{label}: blobs={stats.blobs} 传输={stats.blobs_sent} 跳过={stats.blobs_skipped} "
+        f"chunks={stats.chunks} 传输={stats.chunks_sent} 跳过={stats.chunks_skipped} "
+        f"字节={stats.bytes_sent}"
+    )
+    if git_output:
+        for line in git_output.splitlines():
+            print(f"  git: {line}")
+
+
+def _cmd_push(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    result: PushResult = push(
+        repo,
+        _cas_remote(args),
+        git_remote=args.git_remote,
+        branch=args.branch,
+        git=not args.no_git,
+    )
+    _report_transfer(f"push {result.branch}", result.stats, result.git_output)
+    return 0
+
+
+def _cmd_pull(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    result: PullResult = pull(
+        repo,
+        _cas_remote(args),
+        git_remote=args.git_remote,
+        branch=args.branch,
+        git=not args.no_git,
+    )
+    _report_transfer(f"pull {result.branch}", result.stats, result.git_output)
+    return 0
+
+
+def _cmd_fetch(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    result: FetchResult = fetch(
+        repo,
+        _cas_remote(args),
+        git_remote=args.git_remote,
+        branch=args.branch,
+        git=not args.no_git,
+    )
+    _report_transfer(f"fetch {result.branch}", result.stats, result.git_output)
+    return 0
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    result = gc(repo, dry_run=args.dry_run)
+    prefix = "gc（dry-run）" if result.dry_run else "gc"
+    print(
+        f"{prefix}: 保留 blobs={result.keep_oids} chunks={result.chunks_kept}  "
+        f"删除 blobs={result.blobs_removed} chunks={result.chunks_removed} "
+        f"释放字节={result.bytes_freed}"
+    )
+    return 0
+
+
+def _sync_common(sub_parser: argparse.ArgumentParser, no_git_help: str) -> None:
+    sub_parser.add_argument("--cas", help="CAS 远端目录（默认取环境变量 ZCWT_CAS_REMOTE）")
+    sub_parser.add_argument("--git-remote", default="origin", help="Git 远端名（默认 origin）")
+    sub_parser.add_argument("--branch", help="分支（默认当前分支）")
+    sub_parser.add_argument("--no-git", action="store_true", help=no_git_help)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zcwt", description="ZCWT 命令行")
     parser.add_argument("--version", action="version", version=f"zcwt {__version__}")
@@ -425,6 +503,22 @@ def build_parser() -> argparse.ArgumentParser:
     merge_p.add_argument("--kernel", help="配方资产的重放内核（默认按配方线索自动选择）")
     merge_p.set_defaults(func=_cmd_merge)
 
+    push_p = sub.add_parser("push", help="推送当前分支：先补 CAS 缺块，再 git push")
+    _sync_common(push_p, "只同步 CAS 块，不执行 git push")
+    push_p.set_defaults(func=_cmd_push)
+
+    pull_p = sub.add_parser("pull", help="拉取当前分支：先 git pull --ff-only，再补齐本地缺块")
+    _sync_common(pull_p, "只补齐本地 CAS 块，不执行 git pull")
+    pull_p.set_defaults(func=_cmd_pull)
+
+    fetch_p = sub.add_parser("fetch", help="抓取当前分支：先 git fetch，再补齐 FETCH_HEAD 的缺块")
+    _sync_common(fetch_p, "只补齐 FETCH_HEAD 的块，不执行 git fetch")
+    fetch_p.set_defaults(func=_cmd_fetch)
+
+    gc_p = sub.add_parser("gc", help="清理本地 CAS 中不被任何 ref 引用的 blob 与块")
+    gc_p.add_argument("--dry-run", action="store_true", help="只统计，不删除")
+    gc_p.set_defaults(func=_cmd_gc)
+
     return parser
 
 
@@ -447,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         ReviewError,
         MigrationError,
         MergeError,
+        SyncError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

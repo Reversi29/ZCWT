@@ -113,6 +113,77 @@ class CasStore:
             raise CorruptBlobError(f"blob {oid} 校验失败")
         return data
 
+    # ---- 块与清单级读写（供远程同步使用） ----
+
+    def has_chunk(self, h: str) -> bool:
+        return self._chunk_path(h).is_file()
+
+    def put_chunk(self, h: str, data: bytes) -> bool:
+        """写入一个块（校验 sha256 与 h 一致）；块已存在返回 False。"""
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != h:
+            raise CorruptBlobError(f"块校验失败：期望 {h}，实际 {digest}")
+        path = self._chunk_path(h)
+        if path.is_file():
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return True
+
+    def get_chunk(self, h: str) -> bytes:
+        path = self._chunk_path(h)
+        if not path.is_file():
+            raise FileNotFoundError(f"块不存在：{h}")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != h:
+            raise CorruptBlobError(f"块 {h} 校验失败")
+        return data
+
+    def manifest(self, oid: str) -> dict | None:
+        """读取 blob 清单；不存在返回 None。"""
+        manifest_path = self._blob_path(oid)
+        if not manifest_path.is_file():
+            return None
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    def write_manifest(self, oid: str, size: int, chunks: list[str]) -> None:
+        """写入 blob 清单（不检查块是否齐全）。"""
+        manifest_path = self._blob_path(oid)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest = {"oid": oid, "size": size, "chunks": list(chunks)}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    def all_oids(self) -> list[str]:
+        blob_dir = self.root / "blobs"
+        if not blob_dir.exists():
+            return []
+        return sorted(p.stem for p in blob_dir.rglob("*.json") if p.is_file())
+
+    def all_chunks(self) -> list[str]:
+        chunk_dir = self.root / "chunks"
+        if not chunk_dir.exists():
+            return []
+        return sorted(p.name for p in chunk_dir.rglob("*") if p.is_file())
+
+    def remove_blob(self, oid: str) -> bool:
+        path = self._blob_path(oid)
+        if not path.is_file():
+            return False
+        path.unlink()
+        return True
+
+    def chunk_size(self, h: str) -> int:
+        """块文件大小；块不存在返回 0。"""
+        path = self._chunk_path(h)
+        return path.stat().st_size if path.is_file() else 0
+
+    def remove_chunk(self, h: str) -> bool:
+        path = self._chunk_path(h)
+        if not path.is_file():
+            return False
+        path.unlink()
+        return True
+
     def stats(self) -> dict[str, object]:
         chunk_dir = self.root / "chunks"
         blob_dir = self.root / "blobs"
