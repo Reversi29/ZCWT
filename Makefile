@@ -6,6 +6,7 @@ demo:
 	python3 scripts/demo_cylinder.py
 	python3 scripts/demo_freecad.py
 	python3 scripts/demo_typed.py
+	python3 scripts/demo_platform.py
 
 spdx:
 	python3 scripts/check_spdx.py

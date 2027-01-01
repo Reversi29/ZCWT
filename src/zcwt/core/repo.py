@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from zcwt.core.cas import CasStore, CorruptBlobError
+from zcwt.core.locks import Lock, LockError, LockManager
+from zcwt.core.permissions import MEMBERS_FILE, Policy
 from zcwt.core.registry import TypeRegistry, default_registry
 from zcwt.core.replay import rebuild_hash, replay
 from zcwt.ir.diff import diff_documents
@@ -77,15 +80,28 @@ def _git_ok(root: Path, *args: str) -> bool:
 class Repo:
     """一个本地 ZCWT 仓库（底层是一个普通 Git 仓库）。"""
 
-    def __init__(self, root: str | Path, registry: TypeRegistry | None = None) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        registry: TypeRegistry | None = None,
+        actor: str | None = None,
+    ) -> None:
         self.root = Path(root).resolve()
         if not (self.root / ".git").exists():
             raise RepoError(f"{self.root} 不是 ZCWT 仓库（缺少 .git）")
         self.cas = CasStore(self.root / ".zcwt" / "cas")
         self.registry = registry if registry is not None else default_registry()
+        self.actor = actor or os.environ.get("ZCWT_USER") or "local"
+        self.policy = Policy(self.root)
+        self.locks_store = LockManager(self.root / ".zcwt" / "locks.json")
 
     @classmethod
-    def init(cls, root: str | Path, registry: TypeRegistry | None = None) -> "Repo":
+    def init(
+        cls,
+        root: str | Path,
+        registry: TypeRegistry | None = None,
+        actor: str | None = None,
+    ) -> "Repo":
         path = Path(root).resolve()
         path.mkdir(parents=True, exist_ok=True)
         _git(path, "init", "-q")
@@ -93,7 +109,7 @@ class Repo:
         if not gitignore.exists():
             gitignore.write_text(".zcwt/\n", encoding="utf-8")
         (path / ".zcwt" / "cas").mkdir(parents=True, exist_ok=True)
-        return cls(path, registry=registry)
+        return cls(path, registry=registry, actor=actor)
 
     # ---- 写 ----
 
@@ -104,17 +120,46 @@ class Repo:
             encoding="utf-8",
         )
 
-    def _commit(self, asset_id: str, message: str) -> str:
-        _git(self.root, "add", "-A", "assets")
-        if not _git(self.root, "status", "--porcelain", "--", "assets").strip():
+    def commit_paths(self, paths: list[str], message: str) -> str:
+        """提交指定路径（相对仓库根）的变更，返回 commit sha。"""
+        _git(self.root, "add", "-A", "--", *paths)
+        if not _git(self.root, "status", "--porcelain", "--", *paths).strip():
             raise RepoError("没有变更可提交")
         _git(self.root, *_IDENTITY, "commit", "-q", "-m", message)
         return _git(self.root, "rev-parse", "HEAD").strip()
+
+    def _commit(self, asset_id: str, message: str) -> str:
+        return self.commit_paths(["assets"], message)
+
+    def _ensure_unlocked(self, asset_id: str) -> None:
+        lock = self.locks_store.get(asset_id)
+        if lock is not None and lock.owner != self.actor:
+            suffix = f"（{lock.reason}）" if lock.reason else ""
+            raise RepoError(f"资产 {asset_id} 已被 {lock.owner} 锁定{suffix}")
+
+    # ---- 锁 ----
+
+    def lock_asset(self, asset_id: str, reason: str = "") -> Lock:
+        self.policy.require(self.actor, "lock")
+        return self.locks_store.acquire(asset_id, self.actor, reason)
+
+    def unlock_asset(self, asset_id: str) -> Lock:
+        lock = self.locks_store.get(asset_id)
+        if lock is None:
+            raise LockError(f"资产 {asset_id} 未锁定")
+        if lock.owner != self.actor:
+            self.policy.require(self.actor, "unlock.any")
+        return self.locks_store.release(asset_id)
+
+    def locks(self) -> list[Lock]:
+        return self.locks_store.all()
 
     def commit_asset(self, asset_id: str, recipe: dict[str, Any], kernel: Kernel, message: str) -> CommitInfo:
         """重放配方 → 快照入 CAS → 配方与指针写入工作区 → git commit。"""
         if not ASSET_ID_RE.match(asset_id):
             raise RepoError(f"asset id 不合法：{asset_id!r}")
+        self.policy.require(self.actor, "commit")
+        self._ensure_unlocked(asset_id)
         errors = validate_document(recipe)
         if errors:
             raise ValidationError(errors)
@@ -136,12 +181,8 @@ class Repo:
         sha = self._commit(asset_id, message)
         return CommitInfo(sha=sha, message=message, asset=asset_id, rebuild_hash=result.rebuild_hash)
 
-    def commit_content(self, asset_id: str, data: bytes, type_id: str, message: str) -> CommitInfo:
-        """按类型提交原始内容：内容入 CAS，meta 记录类型与身份，diff 走类型注册表。"""
-        if not ASSET_ID_RE.match(asset_id):
-            raise RepoError(f"asset id 不合法：{asset_id!r}")
-        self.registry.get(type_id)  # 未知类型由注册表抛 RegistryError
-
+    def _write_content(self, asset_id: str, data: bytes, type_id: str) -> str:
+        """写入一个内容资产的 CAS、meta 与指针，返回内容哈希（不提交 git）。"""
         blob = self.cas.put_bytes(data)
         content_hash = rebuild_hash(data)
         model = self.registry.extract(type_id, data)
@@ -161,7 +202,17 @@ class Repo:
         stale = asset_dir / "recipe.json"
         if stale.exists():
             stale.unlink()
+        return content_hash
 
+    def commit_content(self, asset_id: str, data: bytes, type_id: str, message: str) -> CommitInfo:
+        """按类型提交原始内容：内容入 CAS，meta 记录类型与身份，diff 走类型注册表。"""
+        if not ASSET_ID_RE.match(asset_id):
+            raise RepoError(f"asset id 不合法：{asset_id!r}")
+        self.policy.require(self.actor, "commit")
+        self._ensure_unlocked(asset_id)
+        self.registry.get(type_id)  # 未知类型由注册表抛 RegistryError
+
+        content_hash = self._write_content(asset_id, data, type_id)
         sha = self._commit(asset_id, message)
         return CommitInfo(
             sha=sha,
@@ -170,6 +221,41 @@ class Repo:
             content_hash=content_hash,
             type=type_id,
         )
+
+    def commit_contents(
+        self, items: list[tuple[str, bytes, str]], message: str
+    ) -> list[CommitInfo]:
+        """批量提交多个内容资产到同一个 commit。items 为 (asset_id, data, type_id)。"""
+        self.policy.require(self.actor, "commit")
+        if not items:
+            raise RepoError("没有可提交的内容")
+        results: list[CommitInfo] = []
+        for asset_id, data, type_id in items:
+            if not ASSET_ID_RE.match(asset_id):
+                raise RepoError(f"asset id 不合法：{asset_id!r}")
+            self._ensure_unlocked(asset_id)
+            self.registry.get(type_id)
+            content_hash = self._write_content(asset_id, data, type_id)
+            results.append(
+                CommitInfo(
+                    sha="",
+                    message=message,
+                    asset=asset_id,
+                    content_hash=content_hash,
+                    type=type_id,
+                )
+            )
+        sha = self._commit("", message)
+        return [
+            CommitInfo(
+                sha=sha,
+                message=info.message,
+                asset=info.asset,
+                content_hash=info.content_hash,
+                type=info.type,
+            )
+            for info in results
+        ]
 
     # ---- 读 ----
 

@@ -13,7 +13,16 @@ python3 -m zcwt.cli ir validate <ir.json>     # 校验一份配方 IR
 python3 -m zcwt.cli extract <a.FCStd> -o recipe.json   # 从 FreeCAD 文档提取配方 IR
 python3 -m zcwt.cli commit <file> --asset <id> --type paper -m "v1"   # 按类型提交内容资产
 python3 -m zcwt.cli meta --asset <id>         # 查看类型与身份元数据
+
+# 平台能力（权限、锁、审阅、导入），当前用户用 ZCWT_USER 指定
+ZCWT_USER=alice python3 -m zcwt.cli member add bob --role contributor
+ZCWT_USER=bob   python3 -m zcwt.cli lock acquire <asset> --reason "编辑中"
+ZCWT_USER=bob   python3 -m zcwt.cli review open --asset <asset> --title "初审"
+ZCWT_USER=alice python3 -m zcwt.cli review decide r-0001 --verdict approved
+python3 -m zcwt.cli import <dir> -m "从旧仓库导入"   # 目录 / Git 仓库 → 内容资产
 ```
+
+平台能力说明见 `docs/platform.md`。
 
 FreeCAD 重放需要本机可用的 `freecadcmd`（或用环境变量 `ZCWT_FREECAD` 指定）；没有 FreeCAD 时提取走纯 Python 降级读取，详见 `docs/drivers.md`。
 

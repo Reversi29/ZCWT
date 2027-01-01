@@ -11,8 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from zcwt import __version__
+from zcwt.core.locks import LockError
+from zcwt.core.migrate import MigrationError, import_tree
+from zcwt.core.permissions import PermissionDenied, ROLES
 from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
+from zcwt.core.reviews import ReviewError, ReviewManager
 from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel
 from zcwt.drivers.freecad import FreeCADDriver
 from zcwt.core.replay import replay
@@ -174,6 +178,100 @@ def _cmd_types(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_member(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    if args.member_command == "add":
+        members = repo.policy.add_member(repo.actor, args.name, args.role)
+        print(f"已登记 {args.name} → {args.role}")
+        print(f"成员：{json.dumps(members, ensure_ascii=False)}")
+        return 0
+    if args.member_command == "remove":
+        members = repo.policy.remove_member(repo.actor, args.name)
+        print(f"已移除 {args.name}")
+        print(f"成员：{json.dumps(members, ensure_ascii=False)}")
+        return 0
+    members = repo.policy.members()
+    if not members:
+        print(f"（单用户本地模式：没有 {repo.policy.path.name}，所有动作放行）")
+        return 0
+    for name, role in sorted(members.items()):
+        print(f"{name:<20} {role}")
+    return 0
+
+
+def _cmd_lock(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    if args.lock_command == "acquire":
+        lock = repo.lock_asset(args.asset, args.reason or "")
+        print(f"已锁定 {lock.asset}（{lock.owner}）")
+        return 0
+    if args.lock_command == "release":
+        lock = repo.unlock_asset(args.asset)
+        print(f"已解锁 {lock.asset}（原持有人 {lock.owner}）")
+        return 0
+    locks = repo.locks()
+    if not locks:
+        print("（没有锁）")
+        return 0
+    for lock in locks:
+        reason = f"  {lock.reason}" if lock.reason else ""
+        print(f"{lock.asset:<24} {lock.owner:<16} {lock.created}{reason}")
+    return 0
+
+
+def _reviews(repo: Repo) -> ReviewManager:
+    return ReviewManager(repo.root / ".zcwt" / "reviews.json", repo.policy)
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    manager = _reviews(repo)
+    if args.review_command == "open":
+        review = manager.open(repo.actor, args.asset, args.rev_from, args.rev_to, args.title or "")
+        print(f"审阅已发起：{review.id}  {review.asset}  {review.rev_from} → {review.rev_to}")
+        return 0
+    if args.review_command == "comment":
+        review = manager.comment(repo.actor, args.review_id, args.body)
+        print(f"评论已添加：{review.id}（共 {len(review.comments)} 条）")
+        return 0
+    if args.review_command == "decide":
+        review = manager.decide(repo.actor, args.review_id, args.verdict, args.note or "")
+        print(f"审阅结论：{review.id} → {review.status}（{review.decided_by}）")
+        return 0
+    if args.review_command == "show":
+        print(json.dumps(manager.get(args.review_id).to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    reviews = manager.list(args.status)
+    if not reviews:
+        print("（暂无审阅）")
+        return 0
+    for review in reviews:
+        print(f"{review.id}  {review.status:<9} {review.asset}  {review.rev_from}..{review.rev_to}  {review.author}")
+    return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    type_map: dict[str, str] = {}
+    for pair in args.map or []:
+        if "=" not in pair:
+            raise MigrationError(f"--map 需要 EXT=TYPE 形式：{pair!r}")
+        ext, _, type_id = pair.partition("=")
+        ext = ext if ext.startswith(".") else "." + ext
+        type_map[ext.lower()] = type_id
+    items = import_tree(
+        repo,
+        args.source,
+        args.message,
+        type_map=type_map or None,
+        fallback_type=args.default_type,
+    )
+    print(f"导入 {len(items)} 个资产：{items[0].sha[:12]}")
+    for item in items:
+        print(f"  {item.asset:<32} {item.type:<8} {item.source}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zcwt", description="ZCWT 命令行")
     parser.add_argument("--version", action="version", version=f"zcwt {__version__}")
@@ -239,6 +337,53 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("type_id")
     types_p.set_defaults(func=_cmd_types)
 
+    member_p = sub.add_parser("member", help="成员与权限（members.json）")
+    member_sub = member_p.add_subparsers(dest="member_command")
+    member_sub.add_parser("list", help="列出成员（默认）")
+    member_add = member_sub.add_parser("add", help="登记或修改成员")
+    member_add.add_argument("name")
+    member_add.add_argument("--role", required=True, choices=list(ROLES))
+    member_rm = member_sub.add_parser("remove", help="移除成员")
+    member_rm.add_argument("name")
+    member_p.set_defaults(func=_cmd_member)
+
+    lock_p = sub.add_parser("lock", help="资产独占锁")
+    lock_sub = lock_p.add_subparsers(dest="lock_command")
+    lock_sub.add_parser("list", help="列出锁（默认）")
+    lock_acq = lock_sub.add_parser("acquire", help="锁定资产")
+    lock_acq.add_argument("asset")
+    lock_acq.add_argument("--reason", default="")
+    lock_rel = lock_sub.add_parser("release", help="解锁资产")
+    lock_rel.add_argument("asset")
+    lock_p.set_defaults(func=_cmd_lock)
+
+    review_p = sub.add_parser("review", help="审阅请求")
+    review_sub = review_p.add_subparsers(dest="review_command")
+    review_list = review_sub.add_parser("list", help="列出审阅（默认）")
+    review_list.add_argument("--status", choices=["open", "approved", "rejected"])
+    review_open = review_sub.add_parser("open", help="发起审阅")
+    review_open.add_argument("--asset", required=True)
+    review_open.add_argument("--from", dest="rev_from", default="HEAD~1")
+    review_open.add_argument("--to", dest="rev_to", default="HEAD")
+    review_open.add_argument("--title", default="")
+    review_comment = review_sub.add_parser("comment", help="添加评论")
+    review_comment.add_argument("review_id")
+    review_comment.add_argument("body")
+    review_decide = review_sub.add_parser("decide", help="给出结论")
+    review_decide.add_argument("review_id")
+    review_decide.add_argument("--verdict", required=True, choices=["approved", "rejected"])
+    review_decide.add_argument("--note", default="")
+    review_show = review_sub.add_parser("show", help="查看审阅详情")
+    review_show.add_argument("review_id")
+    review_p.set_defaults(func=_cmd_review)
+
+    import_p = sub.add_parser("import", help="把已有目录 / Git 仓库导入为内容资产")
+    import_p.add_argument("source")
+    import_p.add_argument("-m", "--message", required=True)
+    import_p.add_argument("--map", action="append", metavar="EXT=TYPE", help="覆盖扩展名→类型映射，可重复")
+    import_p.add_argument("--default-type", default="binary", help="未知扩展名的类型（默认 binary）")
+    import_p.set_defaults(func=_cmd_import)
+
     return parser
 
 
@@ -251,6 +396,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(func(args))
-    except (RepoError, ValidationError, RegistryError, DriverError) as exc:
+    except (
+        RepoError,
+        ValidationError,
+        RegistryError,
+        DriverError,
+        PermissionDenied,
+        LockError,
+        ReviewError,
+        MigrationError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
