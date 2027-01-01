@@ -4,6 +4,7 @@
 
 from zcwt.core.asset import Asset, AssetMeta
 from zcwt.core.cas import BlobRef, CasStore
+from zcwt.core.registry import RegistryError, TypeDescriptor, TypeRegistry, default_registry
 from zcwt.core.replay import ReplayResult, rebuild_hash, replay
 from zcwt.core.repo import CommitInfo, Repo, RepoError, VerifyResult
 
@@ -13,10 +14,14 @@ __all__ = [
     "BlobRef",
     "CasStore",
     "CommitInfo",
+    "RegistryError",
     "Repo",
     "RepoError",
     "ReplayResult",
+    "TypeDescriptor",
+    "TypeRegistry",
     "VerifyResult",
+    "default_registry",
     "rebuild_hash",
     "replay",
 ]

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from zcwt import __version__
+from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.drivers.cylinder import CylinderKernel
 from zcwt.core.replay import replay
@@ -105,6 +106,28 @@ def _cmd_cas_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_types(args: argparse.Namespace) -> int:
+    reg = default_registry()
+    if args.type_command == "show":
+        desc = reg.get(args.type_id)
+        info = {
+            "type": desc.id,
+            "parent": desc.parent,
+            "chain": list(reg.chain(desc.id)),
+            "mode": reg.effective_mode(desc.id),
+            "merge": reg.effective_merge(desc.id),
+            "facets": list(reg.effective_facets(desc.id)),
+            "own_facets": list(desc.facets),
+            "identity": list(reg.effective_identity(desc.id)),
+        }
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    for tid in reg.types():
+        facets = ",".join(reg.effective_facets(tid)) or "-"
+        print(f"{tid:<16} mode={reg.effective_mode(tid):<8} merge={reg.effective_merge(tid):<6} facets={facets}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zcwt", description="ZCWT 命令行")
     parser.add_argument("--version", action="version", version=f"zcwt {__version__}")
@@ -151,6 +174,13 @@ def build_parser() -> argparse.ArgumentParser:
     stats = cas_sub.add_parser("stats", help="CAS 统计")
     stats.set_defaults(func=_cmd_cas_stats)
 
+    types_p = sub.add_parser("types", help="类型注册表")
+    types_sub = types_p.add_subparsers(dest="type_command")
+    types_sub.add_parser("list", help="列出类型（默认）")
+    show = types_sub.add_parser("show", help="查看类型详情")
+    show.add_argument("type_id")
+    types_p.set_defaults(func=_cmd_types)
+
     return parser
 
 
@@ -163,6 +193,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(func(args))
-    except (RepoError, ValidationError) as exc:
+    except (RepoError, ValidationError, RegistryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -51,3 +51,25 @@ def test_ir_validate_bad(workdir):
     result = _run("ir", "validate", str(f))
     assert result.returncode == 1
     assert "error" in result.stderr
+
+
+def test_types_list():
+    result = _run("types")
+    assert result.returncode == 0
+    assert "paper" in result.stdout
+    assert "video" in result.stdout
+
+
+def test_types_show():
+    result = _run("types", "show", "paper")
+    assert result.returncode == 0
+    info = json.loads(result.stdout)
+    assert info["chain"] == ["paper", "structured-doc", "text", "asset"]
+    assert info["facets"] == ["text", "structure", "citation"]
+    assert info["mode"] == "recipe"
+
+
+def test_types_show_unknown():
+    result = _run("types", "show", "nope")
+    assert result.returncode == 1
+    assert "error" in result.stderr

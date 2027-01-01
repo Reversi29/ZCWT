@@ -131,3 +131,22 @@ asset
 - 类型版本化：类型自身演进（如 paper v2 加字段）如何与资产版本对齐。
 - 第三方插件的信任模型：沙箱、签名、权限范围。
 - `lineage` 的存储位置：随资产走还是独立索引。
+
+## 11. 实现对照（M3）
+
+| 内容 | 位置 |
+| --- | --- |
+| 描述符与注册表（继承、校验、提取、差异、身份） | `src/zcwt/core/registry.py` |
+| facet 接口 | `src/zcwt/sdk/facet.py` |
+| 内置 facet：text / structure / citation / timeline / dataset | `src/zcwt/facets/` |
+| 内置类型与 `default_registry()` | `src/zcwt/core/registry.py` |
+| 命令行 `zcwt types [list|show <id>]` | `src/zcwt/cli/main.py` |
+
+实现约定：
+
+- `mode` / `merge` 缺省为 `None`，表示继承父类型；`effective_mode` / `effective_merge` 沿继承链取第一个非空值。
+- `effective_facets` 自根向下累计，`effective_identity` 自身在前、父类型在后，末尾总带 `contentHash`。
+- `extract` 逐个运行生效 facet，任一返回 `None` 即视为该面不可用；全部不可用时整体返回 `None`，资产退化为快照。
+- `diff` 汇总所有可用 facet 的变更；不可用的 facet 记入 `degraded_facets`；全部不可用时退回内容级比较（`strategy: "content"`，变更类型 `content.changed`）。
+- facet 可选实现 `identity(model) -> dict`，返回领域身份（如 `doi`），由 `registry.identity()` 合并。
+- 类型只能引用已注册的父类型，因此注册阶段天然无环；自指或不存在的父类型直接拒绝。
