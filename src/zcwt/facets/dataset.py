@@ -51,6 +51,23 @@ class DatasetFacet:
                     changes.append({"kind": "row.added", "row": idx + 1, "data": after["rows"][idx]})
         return changes
 
+    def merge(self, base: bytes, ours: bytes, theirs: bytes) -> FacetMerge | None:
+        models = [self.extract(data) for data in (base, ours, theirs)]
+        if any(m is None for m in models):
+            return FacetMerge(
+                ok=False,
+                conflicts=(
+                    {
+                        "kind": "dataset.base-missing",
+                        "message": "三版内容中至少一版无法解析为 dataset 语义模型（基线缺失或格式不合法），无法自动合并",
+                    },
+                ),
+            )
+        return merge_dataset(*models)  # type: ignore[arg-type]
+
+    def serialize(self, model: dict[str, Any]) -> bytes:
+        return serialize_dataset(model)
+
 
 def merge_dataset(base: dict[str, Any], ours: dict[str, Any], theirs: dict[str, Any]) -> FacetMerge:
     """dataset 三路合并。

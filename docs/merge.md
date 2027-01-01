@@ -51,13 +51,17 @@ merge_asset(repo, asset, theirs, message, kernel=None, base=None, review_id=None
 
 | 策略 | 行为 |
 | --- | --- |
-| `auto` | 按类型的生效 facet 选择语义合并器：`text` → 行级合并；`dataset` → 表格合并；`timeline` → 时间线合并；都没有则报错提示手工合并 |
+| `auto` | 用生效 facet 中声明了合并能力的 facet 做三路合并（内置：`text` 行级合并、`dataset` 表格合并、`timeline` 时间线合并）；没有可合并 facet 则报错提示手工合并 |
 | `manual` | 需要 `--review <id>`：审阅必须针对该资产、状态为 `approved`、且其 `from..to` 解析后的提交对与 `ours..theirs` 一致；通过后采纳 theirs |
 | `lock` | 只能由该资产的锁持有人执行；通过后采纳 theirs |
 | 未知策略 | 报错 |
 
-`auto` 的分派顺序：`text` → `dataset` → `timeline`（如 `paper` 含 text facet 仍走文本合并）。
-三种合并器共用同一套序列三路归并内核（`src/zcwt/facets/sequence.py` 的 `merge_sequences`）：
+`auto` 的分派顺序：按类型的 `mergeable_facets`（生效 facet 中实现了 `merge` + `serialize` 的，自根向下）依次尝试，
+第一个返回非 `None` 结果的 facet 生效；`ok=False` 即以其冲突结束，`None` 则跳过（如 `paper` 含 text facet 仍走文本合并）。
+分派由 `repo.registry.merge_auto(type_id, base, ours, theirs)` 完成，核心不再硬编码 facet 名单：
+第三方 facet 插件只要实现 `merge(base, ours, theirs) -> FacetMerge | None` 与 `serialize(model) -> bytes`
+即可参与 `auto` 合并，无需改动核心代码（见 `plugins.md`）。
+三种内置合并器共用同一套序列三路归并内核（`src/zcwt/facets/sequence.py` 的 `merge_sequences`）：
 只有一侧改动的区间取该侧；两侧改动同一区间且结果相同取一次；否则冲突。
 合并结果会重新序列化后提交（CSV 用 `\n` 换行与标准最小引号规则，时间线 JSON 两空格缩进）。
 
@@ -107,8 +111,9 @@ merge_asset(repo, asset, theirs, message, kernel=None, base=None, review_id=None
 
 ## 6. 限制（v0.1）
 
-- `auto` 策略覆盖 `text` / `dataset` / `timeline` 三个 facet；其他 facet（如 `structure` / `citation`）不单独合并，
-  由所在类型的 text facet 合并结果承载。
+- `auto` 策略由各类型生效 facet 自行声明合并能力：内置可合并的为 `text` / `dataset` / `timeline`；
+  其他 facet（如 `structure` / `citation`）未声明 `merge`，不单独合并，由所在类型的 text facet 合并结果承载；
+  插件 facet 可自行声明参与（见 `plugins.md`）。
 - 表格与时间线合并后按规范格式重新序列化（CSV 列序保持 schema 顺序、`\n` 换行；时间线 JSON 两空格缩进），
   不保留原文件的排版细节（如空行、引号风格、键顺序）。
 - 表格合并把行当作无身份元素做序列对齐：同一行被两侧改成不同内容即冲突，不做按主键的语义对齐。

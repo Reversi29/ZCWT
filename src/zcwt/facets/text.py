@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from zcwt.facets.sequence import merge_sequences
+from zcwt.sdk.facet import FacetMerge
 
 
 class TextFacet:
@@ -37,6 +38,22 @@ class TextFacet:
                 for idx in range(j1, j2):
                     changes.append({"kind": "text.line.added", "line": idx + 1, "text": b_lines[idx]})
         return changes
+
+    def merge(self, base: bytes, ours: bytes, theirs: bytes) -> FacetMerge | None:
+        try:
+            base_text, ours_text, theirs_text = (d.decode("utf-8") for d in (base, ours, theirs))
+        except UnicodeDecodeError:
+            return FacetMerge(
+                ok=False,
+                conflicts=({"kind": "text.invalid", "message": "内容不是合法 UTF-8，无法自动合并"},),
+            )
+        result = merge_text(base_text, ours_text, theirs_text)
+        if not result.ok:
+            return FacetMerge(ok=False, conflicts=result.conflicts)
+        return FacetMerge(ok=True, model=result.text)
+
+    def serialize(self, model: str) -> bytes:
+        return model.encode("utf-8")
 
 
 @dataclass(frozen=True)

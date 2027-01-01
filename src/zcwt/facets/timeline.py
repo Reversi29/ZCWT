@@ -75,6 +75,23 @@ class TimelineFacet:
                 changes.append({"kind": "clip.removed", "clip": clip_id})
         return changes
 
+    def merge(self, base: bytes, ours: bytes, theirs: bytes) -> FacetMerge | None:
+        models = [self.extract(data) for data in (base, ours, theirs)]
+        if any(m is None for m in models):
+            return FacetMerge(
+                ok=False,
+                conflicts=(
+                    {
+                        "kind": "timeline.base-missing",
+                        "message": "三版内容中至少一版无法解析为 timeline 语义模型（基线缺失或格式不合法），无法自动合并",
+                    },
+                ),
+            )
+        return merge_timeline(*models)  # type: ignore[arg-type]
+
+    def serialize(self, model: dict[str, Any]) -> bytes:
+        return serialize_timeline(model)
+
 
 # ---- 三路合并 ----
 

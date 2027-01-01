@@ -10,6 +10,8 @@ make demo                                     # 圆柱 + FreeCAD + 论文 + 平�
 make check-freecad                            # FreeCAD 真机冒烟（无 FreeCAD 时跳过）
 python3 -m zcwt.cli types                     # 列出内置类型
 python3 -m zcwt.cli types show paper          # 查看类型详情
+python3 -m zcwt.cli kernels                   # 列出重放内核（内置 + 插件）
+python3 -m zcwt.cli drivers                   # 列出驱动（内置 + 插件）
 python3 -m zcwt.cli ir validate <ir.json>     # 校验一份配方 IR
 python3 -m zcwt.cli extract <a.FCStd> -o recipe.json   # 从 FreeCAD 文档提取配方 IR
 python3 -m zcwt.cli commit <file> --asset <id> --type paper -m "v1"   # 按类型提交内容资产
@@ -33,7 +35,9 @@ python3 -m zcwt.cli gc [--dry-run]                             # 清理不被任
 
 提交作者取当前用户 `ZCWT_USER`（默认 `local`），邮箱为 `<actor>@zcwt.local`；提交只带 `assets/` 下的改动。
 
-平台能力说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步说明见 `docs/sync.md`。
+平台能力说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步说明见 `docs/sync.md`，插件说明见 `docs/plugins.md`。
+
+`pip install -e .` 后可直接用 `zcwt` 命令（等价于 `python3 -m zcwt.cli`）。第三方内核、驱动、facet、类型以 entry points 插件包发布，安装即生效；`ZCWT_PLUGINS=0` 可临时禁用插件加载。
 
 FreeCAD 重放需要本机可用的 `freecadcmd`（或用环境变量 `ZCWT_FREECAD` 指定）；没有 FreeCAD 时提取走纯 Python 降级读取，详见 `docs/drivers.md`。
 
@@ -42,7 +46,7 @@ FreeCAD 重放需要本机可用的 `freecadcmd`（或用环境变量 `ZCWT_FREE
 | `docs/` | 设计文档（架构、配方 IR 规范、类型注册表、驱动与 FreeCAD 接入） |
 | `spec/` | 配方 IR 的 JSON Schema |
 | `src/zcwt/core/` | 平台核心：Asset、CAS、重放引擎、仓库层、类型注册表 |
-| `src/zcwt/sdk/` | 驱动 SDK、内核接口、facet 接口与注册表 |
+| `src/zcwt/sdk/` | 驱动 SDK、内核接口、facet 接口与注册表、插件发现（entry points） |
 | `src/zcwt/drivers/` | 驱动与内核（圆柱演示、FreeCAD 驱动与桥接） |
 | `src/zcwt/facets/` | 内置 facet（text / structure / citation / timeline / dataset） |
 | `src/zcwt/ir/` | 配方 IR 校验器、规范序列化、语义 diff |

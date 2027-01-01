@@ -13,9 +13,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from zcwt.sdk.plugins import load_entry_points, materialize
 from zcwt.facets import builtin_facets
 from zcwt.ir.canonical import canonical_hash
-from zcwt.sdk.facet import Facet, facet_identity
+from zcwt.sdk.facet import AutoMergeResult, Facet, facet_identity, is_mergeable
 
 VALID_MODES = frozenset({"recipe", "hybrid", "snapshot"})
 VALID_MERGE = frozenset({"auto", "manual", "lock"})
@@ -200,6 +201,24 @@ class TypeRegistry:
                 out.update(facet_identity(self._facets[fid], facet_model))
         return out
 
+    # ---- 合并 ----
+
+    def mergeable_facets(self, type_id: str) -> tuple[str, ...]:
+        """生效 facet 中声明了 merge + serialize 的 facet（按生效顺序）。"""
+        return tuple(fid for fid in self.effective_facets(type_id) if is_mergeable(self._facets[fid]))
+
+    def merge_auto(self, type_id: str, base: bytes, ours: bytes, theirs: bytes) -> AutoMergeResult | None:
+        """auto 策略：用第一个可合并的生效 facet 做三路合并；没有可合并 facet 时返回 None。"""
+        for fid in self.mergeable_facets(type_id):
+            facet = self._facets[fid]
+            result = facet.merge(base, ours, theirs)
+            if result is None:
+                continue
+            if not result.ok:
+                return AutoMergeResult(facet=fid, ok=False, conflicts=tuple(result.conflicts))
+            return AutoMergeResult(facet=fid, ok=True, data=facet.serialize(result.model))
+        return None
+
     @staticmethod
     def _content_diff(
         type_id: str,
@@ -224,9 +243,15 @@ class TypeRegistry:
 
 
 def default_registry() -> TypeRegistry:
-    """内置 facet 与五个基础类型族（Text / StructuredDoc / Image / TimeBasedMedia / Dataset）。"""
+    """内置 facet 与五个基础类型族（Text / StructuredDoc / Image / TimeBasedMedia / Dataset），
+    另加载 entry point 插件（zcwt.facets / zcwt.types）。"""
     registry = TypeRegistry()
     for facet in builtin_facets():
+        registry.register_facet(facet)
+    for name, obj in load_entry_points("zcwt.facets"):
+        facet = materialize(obj)
+        if not (callable(getattr(facet, "extract", None)) and callable(getattr(facet, "diff", None))):
+            raise RegistryError(f"插件 facet zcwt.facets:{name} 不符合 Facet 协议")
         registry.register_facet(facet)
 
     registry.register_type(TypeDescriptor(id="asset", mode="snapshot", merge="manual", identity=("contentHash",)))
@@ -253,4 +278,11 @@ def default_registry() -> TypeRegistry:
     registry.register_type(
         TypeDescriptor(id="dataset", parent="asset", mode="recipe", facets=("dataset",), merge="auto")
     )
+
+    for name, obj in load_entry_points("zcwt.types"):
+        descs = list(obj) if isinstance(obj, (list, tuple)) else [obj]
+        for desc in descs:
+            if not isinstance(desc, TypeDescriptor):
+                raise RegistryError(f"插件类型 zcwt.types:{name} 不是 TypeDescriptor：{desc!r}")
+            registry.register_type(desc)
     return registry

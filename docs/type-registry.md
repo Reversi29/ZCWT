@@ -68,10 +68,15 @@ Facet {
   id: string
   extract(asset) -> Model | null
   diff(a, b) -> Change[] | null
-  merge(base, a, b) -> Result | Conflict[]
-  preview(model) -> RenderRef
+  merge(base, a, b) -> Result | Conflict[] | null   // 可选：可合并 facet
+  serialize(model) -> bytes                          // 可选：与 merge 成对声明
+  preview(model) -> RenderRef                        // 设计占位，尚未实现
 }
 ```
+
+实现上（`src/zcwt/sdk/facet.py`）把可选能力单独定义为 `MergeableFacet` 协议：
+同时提供 `merge(base, ours, theirs) -> FacetMerge | None` 与 `serialize(model) -> bytes` 的 facet 才算可合并，
+由 `is_mergeable(facet)` 判定。内置实现为 `text` / `dataset` / `timeline`，详见 `plugins.md`。
 
 v0.1 内置 facet：
 
@@ -149,6 +154,11 @@ asset
 - `extract` 逐个运行生效 facet，任一返回 `None` 即视为该面不可用；全部不可用时整体返回 `None`，资产退化为快照。
 - `diff` 汇总所有可用 facet 的变更；不可用的 facet 记入 `degraded_facets`；全部不可用时退回内容级比较（`strategy: "content"`，变更类型 `content.changed`）。
 - facet 可选实现 `identity(model) -> dict`，返回领域身份（如 `doi`），由 `registry.identity()` 合并。
+- facet 可选实现 `merge(base, ours, theirs) -> FacetMerge | None` 与 `serialize(model) -> bytes`：
+  `merge` 返回 `FacetMerge(ok=True, model=...)` 表示合并成功，`ok=False` 表示冲突，`None` 表示该面不适用、交给下一个可合并 facet。
+  `TypeRegistry.mergeable_facets(type_id)` 列出生效 facet 中可合并的（按生效顺序），
+  `TypeRegistry.merge_auto(type_id, base, ours, theirs)` 依次尝试并返回 `AutoMergeResult(facet, ok, data, conflicts)`；
+  全部不适用时返回 `None`。`auto` 合并策略即委托给 `merge_auto`。
 - 类型只能引用已注册的父类型，因此注册阶段天然无环；自指或不存在的父类型直接拒绝。
 
 ## 12. 实现对照（M3.5 仓库层接入）
@@ -175,3 +185,20 @@ asset
 | 仓库层类型感知（`kind` / `read_meta` / `commit_content` / facet diff / 快照校验） | `src/zcwt/core/repo.py` |
 | 内容资产端到端演示 | `scripts/demo_typed.py` |
 | 仓库层类型测试 | `tests/test_repo_typed.py` |
+
+## 13. 实现对照（M7：facet 合并协议与插件注册）
+
+| 内容 | 位置 |
+| --- | --- |
+| `FacetMerge` / `AutoMergeResult` / `MergeableFacet` / `is_mergeable` | `src/zcwt/sdk/facet.py`（SDK 统一导出） |
+| 内置可合并 facet：`text` / `dataset` / `timeline` | `src/zcwt/facets/` |
+| `mergeable_facets` / `merge_auto` | `src/zcwt/core/registry.py` |
+| `auto` 策略委托注册表 | `src/zcwt/core/merge.py` |
+| 插件发现与加载（entry points） | `src/zcwt/sdk/plugins.py` |
+| `zcwt.facets` / `zcwt.types` 插件加载 | `src/zcwt/core/registry.py` 的 `default_registry()` |
+| 插件文档 | `docs/plugins.md` |
+
+- 注册表加载插件：`default_registry()` 先注册内置 facet，再加载 `zcwt.facets`（校验 `extract` / `diff` 可调用）；
+  内置类型注册完毕后再加载 `zcwt.types`（`TypeDescriptor` 或可迭代对象，按顺序注册）。
+- 插件对象的 id 与内置重名、不符合协议、类型引用未注册的父类型或 facet，都在加载时直接抛错（`PluginError` / `RegistryError`）。
+- `ZCWT_PLUGINS=0` 可禁用全部插件加载。

@@ -12,6 +12,9 @@ license = "AGPL-3.0-or-later"
 authors = [{ name = "ZCWT" }]
 dependencies = []
 
+[project.scripts]
+zcwt = "zcwt.cli.main:main"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 

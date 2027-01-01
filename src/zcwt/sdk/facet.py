@@ -17,6 +17,16 @@ class FacetMerge:
     conflicts: tuple[dict[str, Any], ...] = ()
 
 
+@dataclass(frozen=True)
+class AutoMergeResult:
+    """按类型生效 facet 做三路合并的结果：ok=True 时 data 为合并后写回的字节。"""
+
+    facet: str
+    ok: bool
+    data: bytes | None = None
+    conflicts: tuple[dict[str, Any], ...] = ()
+
+
 @runtime_checkable
 class Facet(Protocol):
     """一个语义面。"""
@@ -30,6 +40,27 @@ class Facet(Protocol):
     def diff(self, before: Any, after: Any) -> list[dict[str, Any]] | None:
         """返回变更列表；无法比较时返回 None（交给下一级回退）。"""
         ...
+
+
+@runtime_checkable
+class MergeableFacet(Facet, Protocol):
+    """可选能力：可做三路合并的 facet。
+
+    merge 接收三版原始字节，返回 FacetMerge（model 为合并后的语义模型）；
+    返回 None 表示该面不适用，交给下一个可合并 facet。
+    serialize 把合并后的模型写回字节。
+    """
+
+    def merge(self, base: bytes, ours: bytes, theirs: bytes) -> FacetMerge | None:
+        ...
+
+    def serialize(self, model: Any) -> bytes:
+        ...
+
+
+def is_mergeable(facet: Any) -> bool:
+    """facet 是否声明了 merge + serialize 能力。"""
+    return callable(getattr(facet, "merge", None)) and callable(getattr(facet, "serialize", None))
 
 
 def facet_identity(facet: Any, model: Any) -> dict[str, str]:

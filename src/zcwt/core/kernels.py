@@ -17,6 +17,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from zcwt.sdk.plugins import load_entry_points, materialize
 from zcwt.core.repo import RepoError
 from zcwt.drivers.cylinder import CylinderKernel
 from zcwt.drivers.freecad import FreeCADKernel
@@ -75,6 +76,8 @@ class KernelRegistry:
         source: str | None = None,
         default: bool = False,
     ) -> None:
+        if not isinstance(id, str) or not id.strip():
+            raise KernelRegistryError(f"内核 id 不合法：{id!r}")
         if id in self._entries:
             raise KernelRegistryError(f"内核已注册：{id}")
         if not callable(factory):
@@ -90,6 +93,9 @@ class KernelRegistry:
 
     def has(self, id: str) -> bool:
         return id in self._entries
+
+    def entries(self) -> tuple[KernelEntry, ...]:
+        return tuple(self._entries.values())
 
     def create(self, id: str) -> Kernel:
         entry = self._entries.get(id)
@@ -137,11 +143,24 @@ class KernelRegistry:
         return self.default()
 
 
+def _plugin_kernels() -> list[tuple[str, Kernel]]:
+    """entry point 组 zcwt.kernels 的内核；不符合 Kernel 协议的插件直接报错。"""
+    out: list[tuple[str, Kernel]] = []
+    for name, obj in load_entry_points("zcwt.kernels"):
+        kernel = materialize(obj)
+        if not (callable(getattr(kernel, "supports", None)) and callable(getattr(kernel, "execute", None))):
+            raise KernelRegistryError(f"插件内核 zcwt.kernels:{name} 不符合 Kernel 协议")
+        out.append((name, kernel))
+    return out
+
+
 def default_kernels() -> KernelRegistry:
-    """内置内核：cylinder（默认演示内核）与 freecad（来源标记 freecad）。"""
+    """内置内核：cylinder（默认演示内核）、freecad（来源标记 freecad），外加 entry point 插件。"""
     registry = KernelRegistry()
     registry.register("cylinder", CylinderKernel, default=True)
     registry.register("freecad", FreeCADKernel, source="freecad")
+    for name, kernel in _plugin_kernels():
+        registry.register(name, lambda k=kernel: k, source=getattr(kernel, "source", None))
     return registry
 
 

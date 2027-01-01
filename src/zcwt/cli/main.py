@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from zcwt import __version__
-from zcwt.core.kernels import kernel_for
+from zcwt.core.kernels import default_kernels, kernel_for
 from zcwt.core.locks import LockError
 from zcwt.core.merge import MergeConflict, MergeError, merge_asset
 from zcwt.core.migrate import MigrationError, import_tree
@@ -21,11 +21,11 @@ from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewError, ReviewManager
 from zcwt.core.sync import FetchResult, PullResult, PushResult, SyncError, fetch, gc, pull, push
-from zcwt.drivers.cylinder import CylinderDriver
-from zcwt.drivers.freecad import FreeCADDriver
 from zcwt.core.replay import replay
+from zcwt.drivers import default_drivers
 from zcwt.ir.validate import ValidationError, validate_document
 from zcwt.sdk.driver import DriverError
+from zcwt.sdk.plugins import PluginError
 
 
 def _load_json(path: str) -> Any:
@@ -64,13 +64,11 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 def _cmd_extract(args: argparse.Namespace) -> int:
     path = Path(args.file)
+    drivers = default_drivers()
     driver_id = args.driver or ("freecad" if path.suffix.lower() == ".fcstd" else "cylinder")
-    if driver_id == "freecad":
-        ir = FreeCADDriver().extract(str(path))
-    elif driver_id == "cylinder":
-        ir = CylinderDriver().extract(str(path))
-    else:
-        raise DriverError(f"未知驱动：{driver_id}")
+    if driver_id not in drivers:
+        raise DriverError(f"未知驱动：{driver_id}（可用：{', '.join(drivers.ids())}）")
+    ir = drivers.get(driver_id).extract(str(path))
     text = json.dumps(ir, ensure_ascii=False, indent=2) + "\n"
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -182,6 +180,23 @@ def _cmd_types(args: argparse.Namespace) -> int:
     for tid in reg.types():
         facets = ",".join(reg.effective_facets(tid)) or "-"
         print(f"{tid:<16} mode={reg.effective_mode(tid):<8} merge={reg.effective_merge(tid):<6} facets={facets}")
+    return 0
+
+
+def _cmd_kernels(args: argparse.Namespace) -> int:
+    registry = default_kernels()
+    for entry in registry.entries():
+        kernel = registry.create(entry.id)
+        source = entry.source or "-"
+        print(f"{entry.id:<16} {getattr(kernel, 'name', '-'):<28} source={source}")
+    return 0
+
+
+def _cmd_drivers(args: argparse.Namespace) -> int:
+    registry = default_drivers()
+    for driver_id in registry.ids():
+        driver = registry.get(driver_id)
+        print(f"{driver_id:<16} mode={getattr(driver, 'mode', '-'):<8} {type(driver).__name__}")
     return 0
 
 
@@ -403,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     extract_p = sub.add_parser("extract", help="从原生文件提取配方 IR（.FCStd → FreeCAD 驱动）")
     extract_p.add_argument("file")
-    extract_p.add_argument("--driver", choices=["freecad", "cylinder"], help="驱动（默认按扩展名推断）")
+    extract_p.add_argument("--driver", help="驱动 id（内置 cylinder / freecad，或插件驱动；默认按扩展名推断）")
     extract_p.add_argument("-o", "--out", help="把配方 IR 写到文件")
     extract_p.set_defaults(func=_cmd_extract)
 
@@ -439,6 +454,12 @@ def build_parser() -> argparse.ArgumentParser:
     cas_sub = cas_p.add_subparsers(dest="cas_command")
     stats = cas_sub.add_parser("stats", help="CAS 统计")
     stats.set_defaults(func=_cmd_cas_stats)
+
+    kernels_p = sub.add_parser("kernels", help="列出重放内核（内置 + 插件）")
+    kernels_p.set_defaults(func=_cmd_kernels)
+
+    drivers_p = sub.add_parser("drivers", help="列出驱动（内置 + 插件）")
+    drivers_p.set_defaults(func=_cmd_drivers)
 
     types_p = sub.add_parser("types", help="类型注册表")
     types_sub = types_p.add_subparsers(dest="type_command")
@@ -542,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         MigrationError,
         MergeError,
         SyncError,
+        PluginError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
