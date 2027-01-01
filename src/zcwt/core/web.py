@@ -1,29 +1,51 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""仓库浏览服务（M8 雏形）：把本地仓库以只读 HTTP JSON API 与单页网页提供。
+"""仓库服务（M8 雏形）：把本地仓库以 HTTP JSON API 与单页网页提供，可读可写。
 
-服务端（stdlib ThreadingHTTPServer，无第三方依赖）：
+服务端（stdlib ThreadingHTTPServer，无第三方依赖）。
 
-    GET /                                   内嵌单页网页（不含仓库数据；开启 token 时页面仍可打开）
-    GET /api/repo                           仓库概况：名称、分支、HEAD、资产数、协调服务、是否需要 token
-    GET /api/assets[?rev=HEAD]              资产列表：id / kind / type / oid / size
-    GET /api/assets/<id>[?rev=HEAD]         资产详情：kind、指针、meta、配方（recipe 资产）
-    GET /api/assets/<id>/log[?limit=20]     该资产的提交历史
-    GET /api/assets/<id>/diff[?from=&to=]   语义 diff；from 缺省为上一个改动该资产的提交
-    GET /api/assets/<id>/verify[?rev=HEAD]  校验：内容资产流式校验快照，配方资产重放配方
-    GET /api/assets/<id>/content[?rev=HEAD] 流式下载快照内容（先整份校验，再逐块写出）
-    GET /api/locks                          锁表（配置协调服务后读服务端；不可达时降级并带 error）
-    GET /api/reviews[?status=…]             审阅表（同上）
+读接口（GET / HEAD）：
 
-只读：所有接口只接受 GET / HEAD，写操作仍走 CLI / SDK。
-错误统一为 {"error": 代码, "message": 说明}；状态码 400（参数或版本不合法）、401（token）、
-404（资产 / 路径不存在）、405（方法不支持）、409（没有可对比的基线）、422（校验无法进行，如缺内核）、
-500（仓库或 CAS 读失败）。
+    GET /                                    内嵌单页网页（不含仓库数据；开启 token 时页面仍可打开）
+    GET /api/repo                            仓库概况：名称、分支、HEAD、资产数、协调服务、鉴权要求、默认操作者
+    GET /api/types                           类型注册表：id / parent / 生效 mode / facets / merge
+    GET /api/assets[?rev=HEAD]               资产列表：id / kind / type / oid / size
+    GET /api/assets/<id>[?rev=HEAD]          资产详情：kind、指针、meta、配方（recipe 资产）
+    GET /api/assets/<id>/log[?limit=20]      该资产的提交历史
+    GET /api/assets/<id>/diff[?from=&to=]    语义 diff；from 缺省为上一个改动该资产的提交
+    GET /api/assets/<id>/verify[?rev=HEAD]   校验：内容资产流式校验快照，配方资产重放配方
+    GET /api/assets/<id>/content[?rev=HEAD]  流式下载快照内容（先整份校验，再逐块写出）
+    GET /api/locks                           锁表（配置协调服务后读服务端；不可达时降级并带 error）
+    GET /api/locks/<asset>                   单个资产的锁（未锁 404）
+    GET /api/reviews[?status=…]              审阅表（同上）
+    GET /api/reviews/<id>                    单条审阅（含评论与结论）
 
-可选 Bearer token 鉴权（`--token` / 环境变量 ZCWT_CAS_TOKEN）：开启后 `/api/*` 都要带
-`Authorization: Bearer <token>`；网页本身是静态壳子，收到 401 时在页面上提示输入令牌。
-配置协调服务（`coord=` / `--coord` / ZCWT_COORD_REMOTE）时锁与审阅读服务端共享状态，
+写接口（POST / PUT / DELETE）：
+
+    PUT    /api/locks/<asset>                加锁，JSON {"reason"}（可空）
+    DELETE /api/locks/<asset>                解锁
+    POST   /api/reviews                      发起审阅，JSON {"asset","from","to","title"}
+    POST   /api/reviews/<id>/comments        评论，JSON {"body"}
+    POST   /api/reviews/<id>/decisions       结论，JSON {"verdict":"approved"|"rejected","note"}
+    POST   /api/assets/<id>/content?type=&message=   提交内容：请求体为原始字节，type 必填
+    POST   /api/assets/<id>/recipe           提交配方，JSON {"recipe","message"}
+    POST   /api/assets/<id>/merge            合并到 HEAD，JSON {"theirs","message","base","review"}
+
+操作者取请求头 X-ZCWT-Actor（缺省用 --actor / ZCWT_USER / local）；每个写请求按操作者构造
+Repo 并走仓库 RBAC（members.json；没有该文件时单用户放行）。写请求串行执行，避免并发提交
+争用 Git 索引。
+
+token 鉴权（Bearer）：--token / 环境变量 ZCWT_CAS_TOKEN 保护全部 /api/*；--write-token /
+环境变量 ZCWT_WEB_WRITE_TOKEN 单独保护写接口（读接口也接受写令牌）；未设写令牌时写接口
+沿用读令牌。网页本身是静态壳子，收到 401 时在页面上弹出令牌设置栏。
+配置协调服务（coord= / --coord / ZCWT_COORD_REMOTE）时锁与审阅读写服务端共享状态，
 协调服务的 token 仍取 ZCWT_CAS_TOKEN。
+
+错误统一为 {"error": 代码, "message": 说明}（合并冲突另带 conflicts）；状态码：
+400（参数或版本不合法）、401（token）、403（权限不足）、404（资产 / 锁 / 审阅 / 路径不存在）、
+405（方法不支持）、409（锁被占、审阅冲突、合并冲突 / 失败、没有变更可提交）、
+411（缺少 Content-Length）、413（请求体过大）、422（校验 / 类型 / 内核 / 重放失败）、
+500（仓库或 CAS 读写失败）、502（协调服务不可达）。
 """
 
 from __future__ import annotations
@@ -31,25 +53,38 @@ from __future__ import annotations
 import functools
 import hmac
 import json
+import os
+import re
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from zcwt.core.cas import CorruptBlobError
-from zcwt.core.coord import TOKEN_ENV, CoordError
+from zcwt.core.coord import ACTOR_HEADER, TOKEN_ENV, CoordError
 from zcwt.core.kernels import KernelRegistryError, kernel_for
+from zcwt.core.locks import LockError
+from zcwt.core.merge import MergeConflict, MergeError, merge_asset
+from zcwt.core.permissions import PermissionDenied
+from zcwt.core.registry import RegistryError
 from zcwt.core.repo import ASSET_ID_RE, Repo, RepoError
+from zcwt.core.reviews import VERDICTS, ReviewError
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
-API_VERSION = "0.1"
+API_VERSION = "0.2"
 DEFAULT_PORT = 8788
+WRITE_TOKEN_ENV = "ZCWT_WEB_WRITE_TOKEN"
+MAX_UPLOAD_BYTES = 64 << 20  # 内容上传请求体默认上限（64 MiB）
 _REVIEW_STATUSES = ("open", "approved", "rejected")
+_REVIEW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MAX_LOG_LIMIT = 200
+_MAX_ACTOR_LEN = 128
+_MAX_JSON_BYTES = 1 << 20
+_DRAIN_LIMIT = 1 << 20
 _STREAM_CHUNK = 65536
 
 
@@ -60,7 +95,7 @@ _PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ZCWT 仓库浏览</title>
+<title>ZCWT 仓库</title>
 <style>
 :root{--bg:#f5f6f8;--panel:#fff;--text:#1b1f24;--muted:#6a737d;--border:#dfe3e8;--accent:#2f6feb;--ok:#1a7f37;--bad:#c62828;--code:#f0f2f5}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1216;--panel:#171b21;--text:#e4e7eb;--muted:#949da8;--border:#2a313a;--accent:#6ea8fe;--ok:#4ac26b;--bad:#ff7b72;--code:#11151a}}
@@ -72,8 +107,15 @@ header h1{margin:0;font-size:15px}
 .spacer{flex:1}
 button{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:4px 10px;cursor:pointer}
 button:hover{border-color:var(--accent)}
-input{padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text)}
-main{display:grid;grid-template-columns:300px minmax(0,1fr);gap:16px;max-width:1320px;margin:0 auto;padding:16px 20px}
+button.link{border:none;background:none;padding:0;color:var(--accent);font-weight:600;word-break:break-all;text-align:left}
+input,select,textarea{font:inherit;padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text)}
+textarea{width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+label[hidden]{display:none}
+#settings{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--border)}
+#settings[hidden]{display:none}
+#settings label{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted)}
+#settings input{width:200px}
+main{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;max-width:1320px;margin:0 auto;padding:16px 20px}
 @media (max-width:860px){main{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:16px}
 .panel h2{font-size:13px;margin:0 0 8px;color:var(--muted);font-weight:600;letter-spacing:.02em}
@@ -86,8 +128,9 @@ button.asset{display:flex;flex-direction:column;align-items:flex-start;width:100
 button.asset.active{border-color:var(--accent);background:rgba(47,111,235,.12)}
 button.asset .name{font-weight:600;word-break:break-all}
 button.asset .meta{font-size:12px;color:var(--muted)}
-.row{display:flex;gap:8px;align-items:baseline;padding:3px 0;border-bottom:1px dashed var(--border)}
+.row{display:flex;gap:8px;align-items:baseline;padding:3px 0;border-bottom:1px dashed var(--border);flex-wrap:wrap}
 .row:last-child{border-bottom:none}
+.row input{flex:1;min-width:110px}
 .row .name{font-weight:600;word-break:break-all}
 .row .meta{color:var(--muted);font-size:12px}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
@@ -97,36 +140,66 @@ button.asset .meta{font-size:12px;color:var(--muted)}
 .kv .v{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all}
 pre{margin:6px 0;padding:10px;background:var(--code);border:1px solid var(--border);border-radius:6px;overflow:auto;max-height:420px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
-#token-bar{display:flex;gap:6px;align-items:center}
-#token-bar[hidden]{display:none}
+.form{display:flex;flex-direction:column;gap:6px}
+.form label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
+.form label[hidden]{display:none}
+.writes{border-top:1px dashed var(--border);margin-top:10px;padding-top:2px}
 </style>
 </head>
 <body>
 <header>
-  <h1>ZCWT 仓库浏览</h1>
+  <h1>ZCWT 仓库</h1>
   <span class="badge" id="repo-name">…</span>
   <span class="badge" id="branch"></span>
   <span class="badge" id="head"></span>
   <span class="badge" id="coord"></span>
+  <span class="badge" id="actor-badge"></span>
   <span class="spacer"></span>
-  <span id="token-bar" hidden><input id="token-input" type="password" placeholder="访问令牌" autocomplete="off"><button id="token-save">保存</button></span>
+  <button id="settings-toggle">令牌 / 操作者</button>
   <button id="refresh">刷新</button>
 </header>
+<div id="settings" hidden>
+  <label>读取令牌 <input id="set-token" type="password" placeholder="--token / ZCWT_CAS_TOKEN" autocomplete="off"></label>
+  <label>写入令牌 <input id="set-write-token" type="password" placeholder="--write-token / ZCWT_WEB_WRITE_TOKEN" autocomplete="off"></label>
+  <label>操作者 <input id="set-actor" placeholder="--actor / ZCWT_USER（缺省 local）" autocomplete="off"></label>
+  <button id="set-save">保存</button>
+  <button id="set-close">收起</button>
+  <span class="muted">令牌只保存在本机浏览器；写操作优先用写入令牌，没有则用读取令牌。</span>
+</div>
 <main>
   <div>
     <section class="panel"><h2>资产</h2><ul class="list" id="assets"></ul></section>
+    <section class="panel">
+      <h2>提交资产</h2>
+      <div class="form">
+        <label>资产 id <input id="sub-asset" placeholder="如 paper-001" autocomplete="off"></label>
+        <label>方式
+          <select id="sub-kind"><option value="content">内容（文件）</option><option value="recipe">配方（JSON）</option></select>
+        </label>
+        <label id="sub-type-row">类型 <select id="sub-type"></select></label>
+        <label>消息 <input id="sub-message" placeholder="提交说明（可选）" autocomplete="off"></label>
+        <label id="sub-file-row">内容文件 <input id="sub-file" type="file"></label>
+        <label id="sub-recipe-row" hidden>配方 JSON <textarea id="sub-recipe" rows="6" spellcheck="false" placeholder='{"nodes": [...]}'></textarea></label>
+        <button id="sub-submit">提交</button>
+        <div id="sub-out"></div>
+      </div>
+    </section>
     <section class="panel"><h2>锁</h2><div id="locks" class="muted">加载中…</div></section>
     <section class="panel"><h2>审阅</h2><div id="reviews" class="muted">加载中…</div></section>
   </div>
   <div>
     <section class="panel" id="detail"><p class="muted">从左侧选择一个资产。</p></section>
+    <section class="panel" id="review-detail" hidden></section>
   </div>
 </main>
 <script>
 "use strict";
-const tokenKey = "zcwt-web-token";
-let token = localStorage.getItem(tokenKey) || "";
+const KEYS = { token: "zcwt-web-token", write: "zcwt-web-write-token", actor: "zcwt-web-actor" };
+let token = localStorage.getItem(KEYS.token) || "";
+let writeToken = localStorage.getItem(KEYS.write) || "";
+let actor = localStorage.getItem(KEYS.actor) || "";
 let currentAsset = null;
+let currentReview = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -144,17 +217,55 @@ function el(tag, attrs, ...children) {
   return node;
 }
 
-function showTokenBar() { $("token-bar").hidden = false; }
+function store(key, value) {
+  if (value) localStorage.setItem(key, value); else localStorage.removeItem(key);
+}
 
-async function api(path) {
-  const headers = token ? { Authorization: "Bearer " + token } : {};
-  const resp = await fetch(path, { headers, cache: "no-store" });
-  if (resp.status === 401) { showTokenBar(); throw new Error("需要访问令牌（401）"); }
+function showSettings() {
+  $("set-token").value = token;
+  $("set-write-token").value = writeToken;
+  $("set-actor").value = actor;
+  $("settings").hidden = false;
+}
+
+function authHeaders(write) {
+  const headers = {};
+  const t = write ? (writeToken || token) : (token || writeToken);
+  if (t) headers.Authorization = "Bearer " + t;
+  if (actor) headers["X-ZCWT-Actor"] = actor;
+  return headers;
+}
+
+async function api(path, opts) {
+  opts = opts || {};
+  const method = opts.method || "GET";
+  const write = method !== "GET" && method !== "HEAD";
+  const headers = authHeaders(write);
+  const init = { method, headers, cache: "no-store" };
+  if (opts.json !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(opts.json);
+  } else if (opts.body !== undefined) {
+    init.body = opts.body;
+  }
+  let resp;
+  try { resp = await fetch(path, init); } catch (err) { throw new Error("网络错误：" + err.message); }
+  if (resp.status === 401) {
+    showSettings();
+    throw new Error(write ? "需要写入令牌（401），请在设置里填写" : "需要访问令牌（401），请在设置里填写");
+  }
   let data = null;
   try { data = await resp.json(); } catch (err) { data = null; }
-  if (!resp.ok) throw new Error((data && (data.message || data.error)) || ("HTTP " + resp.status));
+  if (!resp.ok) {
+    const e = new Error((data && (data.message || data.error)) || ("HTTP " + resp.status));
+    e.status = resp.status;
+    e.data = data;
+    throw e;
+  }
   return data;
 }
+
+function showError(out, err) { out.replaceChildren(el("p", { class: "err" }, err.message || String(err))); }
 
 async function loadInfo() {
   try {
@@ -163,10 +274,26 @@ async function loadInfo() {
     $("branch").textContent = info.branch || "(分离头指针)";
     $("head").textContent = info.head ? info.head.slice(0, 12) : "(无提交)";
     $("coord").textContent = info.coord ? "协调服务 " + info.coord : "本地协调状态";
-    if (info.token_required && !token) showTokenBar();
+    $("actor-badge").textContent = "操作者 " + (actor || info.default_actor || "local");
+    const needRead = info.token_required && !token && !writeToken;
+    const needWrite = info.separate_write_token && !writeToken;
+    if (needRead || needWrite) showSettings();
   } catch (err) {
     $("repo-name").textContent = err.message;
   }
+}
+
+async function loadTypes() {
+  const sel = $("sub-type");
+  try {
+    const data = await api("/api/types");
+    const prev = sel.value;
+    sel.replaceChildren();
+    for (const t of data.types) {
+      sel.append(el("option", { value: t.id }, t.id + "（" + t.mode + " · merge " + t.merge + "）"));
+    }
+    if (prev) sel.value = prev;
+  } catch (err) { /* 401 时设置栏已弹出，保存令牌后重新加载 */ }
 }
 
 async function loadAssets() {
@@ -213,7 +340,7 @@ async function loadReviews() {
     if (!data.reviews.length) { box.append(el("p", { class: "muted" }, "（暂无审阅）")); return; }
     for (const r of data.reviews) {
       box.append(el("div", { class: "row" },
-        el("span", { class: "name" }, r.id + " " + r.asset),
+        el("button", { class: "link", onclick: () => selectReview(r.id) }, r.id + " " + r.asset),
         el("span", { class: "meta" }, r.status + " · " + r.author + " · " + r.from + ".." + r.to + (r.title ? " · " + r.title : ""))));
     }
   } catch (err) {
@@ -225,7 +352,9 @@ function kv(label, value) {
   return el("div", { class: "kv" }, el("span", { class: "k" }, label), el("span", { class: "v" }, value));
 }
 
-function showError(out, err) { out.replaceChildren(el("p", { class: "err" }, err.message || String(err))); }
+function assetPath(id, action) {
+  return "/api/assets/" + encodeURIComponent(id) + (action ? "/" + action : "");
+}
 
 async function selectAsset(id) {
   currentAsset = id;
@@ -233,7 +362,7 @@ async function selectAsset(id) {
   const box = $("detail");
   box.replaceChildren(el("p", { class: "muted" }, "加载中…"));
   try {
-    const detail = await api("/api/assets/" + encodeURIComponent(id));
+    const detail = await api(assetPath(id));
     renderDetail(detail);
   } catch (err) {
     box.replaceChildren(el("p", { class: "err" }, err.message));
@@ -243,12 +372,34 @@ async function selectAsset(id) {
 function renderDetail(detail) {
   const box = $("detail");
   const out = el("div", {});
+  const wout = el("div", { id: "write-out" });
   const kindLabel = detail.kind === "recipe" ? "recipe" : (detail.type || "content");
   const actions = el("div", { class: "actions" },
     el("button", { onclick: () => runLog(detail, out) }, "日志"),
     el("button", { onclick: () => runDiff(detail, out) }, "与上一版对比"),
     el("button", { onclick: () => runVerify(detail, out) }, "校验"),
     el("button", { onclick: () => download(detail.id).catch((err) => showError(out, err)) }, "下载内容"));
+  const writes = el("div", { class: "writes" },
+    el("h3", {}, "加锁 / 解锁"),
+    el("div", { class: "row" },
+      el("input", { id: "lock-reason", placeholder: "加锁原因（可选）", autocomplete: "off" }),
+      el("button", { onclick: () => lockAsset(detail, wout) }, "加锁"),
+      el("button", { onclick: () => unlockAsset(detail, wout) }, "解锁")),
+    el("h3", {}, "发起审阅"),
+    el("div", { class: "row" },
+      el("input", { id: "rev-from", value: "HEAD~1", placeholder: "from", autocomplete: "off" }),
+      el("input", { id: "rev-to", value: "HEAD", placeholder: "to", autocomplete: "off" }),
+      el("input", { id: "rev-title", placeholder: "标题（可选）", autocomplete: "off" }),
+      el("button", { onclick: () => openReview(detail, wout) }, "发起审阅")),
+    el("h3", {}, "合并到当前 HEAD"),
+    el("div", { class: "row" },
+      el("input", { id: "merge-theirs", placeholder: "theirs：要合并的版本（分支 / sha）", autocomplete: "off" }),
+      el("input", { id: "merge-review", placeholder: "审阅 id（manual 策略需要，可选）", autocomplete: "off" }),
+      el("input", { id: "merge-message", placeholder: "合并说明（可选）", autocomplete: "off" }),
+      el("button", { onclick: () => mergeAsset(detail, wout) }, "合并")),
+    el("div", { class: "actions" },
+      el("button", { onclick: () => fillSubmit(detail) }, "在左侧提交新版本")),
+    wout);
   box.replaceChildren(
     el("h2", {}, detail.id + "  ", el("span", { class: "badge" }, kindLabel)),
     el("div", { class: "kvs" },
@@ -257,6 +408,7 @@ function renderDetail(detail) {
       kv("version", detail.pointer.version || "")),
     actions,
     out,
+    writes,
     el("h3", {}, detail.kind === "recipe" ? "配方" : "元数据"),
     el("pre", {}, JSON.stringify(detail.kind === "recipe" ? detail.recipe : detail.meta, null, 2)));
 }
@@ -264,7 +416,7 @@ function renderDetail(detail) {
 async function runLog(detail, out) {
   out.replaceChildren(el("p", { class: "muted" }, "加载日志…"));
   try {
-    const data = await api("/api/assets/" + encodeURIComponent(detail.id) + "/log");
+    const data = await api(assetPath(detail.id, "log"));
     out.replaceChildren(el("h3", {}, "提交历史"));
     if (!data.commits.length) out.append(el("p", { class: "muted" }, "（暂无提交）"));
     for (const c of data.commits) {
@@ -276,7 +428,7 @@ async function runLog(detail, out) {
 async function runDiff(detail, out) {
   out.replaceChildren(el("p", { class: "muted" }, "计算语义 diff…"));
   try {
-    const data = await api("/api/assets/" + encodeURIComponent(detail.id) + "/diff");
+    const data = await api(assetPath(detail.id, "diff"));
     const d = data.diff;
     out.replaceChildren(
       el("h3", {}, "diff：" + d.revs.from + " → " + d.revs.to + "（策略 " + (d.strategy || "ir") + "，共 " + d.summary.total + " 项）"),
@@ -287,7 +439,7 @@ async function runDiff(detail, out) {
 async function runVerify(detail, out) {
   out.replaceChildren(el("p", { class: "muted" }, "校验中…"));
   try {
-    const v = await api("/api/assets/" + encodeURIComponent(detail.id) + "/verify");
+    const v = await api(assetPath(detail.id, "verify"));
     let verdict = "通过";
     if (!v.ok) verdict = v.unresolved.length ? "配方漂移：unresolved 节点 " + v.unresolved.join(", ") : "未通过";
     out.replaceChildren(
@@ -298,9 +450,8 @@ async function runVerify(detail, out) {
 }
 
 async function download(asset) {
-  const headers = token ? { Authorization: "Bearer " + token } : {};
-  const resp = await fetch("/api/assets/" + encodeURIComponent(asset) + "/content", { headers });
-  if (resp.status === 401) { showTokenBar(); throw new Error("需要访问令牌（401）"); }
+  const resp = await fetch(assetPath(asset, "content"), { headers: authHeaders(false) });
+  if (resp.status === 401) { showSettings(); throw new Error("需要访问令牌（401）"); }
   if (!resp.ok) {
     let message = "下载失败：HTTP " + resp.status;
     try { const data = await resp.json(); message = data.message || data.error || message; } catch (err) { /* 非 JSON */ }
@@ -315,6 +466,178 @@ async function download(asset) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// ---- 写操作 ----
+
+function syncSubmitKind() {
+  const recipe = $("sub-kind").value === "recipe";
+  $("sub-type-row").hidden = recipe;
+  $("sub-file-row").hidden = recipe;
+  $("sub-recipe-row").hidden = !recipe;
+}
+
+function fillSubmit(detail) {
+  $("sub-asset").value = detail.id;
+  $("sub-kind").value = detail.kind === "recipe" ? "recipe" : "content";
+  syncSubmitKind();
+  $("sub-asset").scrollIntoView({ behavior: "smooth", block: "center" });
+  $("sub-message").focus();
+}
+
+async function submitAsset() {
+  const out = $("sub-out");
+  out.replaceChildren(el("p", { class: "muted" }, "提交中…"));
+  try {
+    const id = $("sub-asset").value.trim();
+    if (!id) throw new Error("请填写资产 id");
+    const message = $("sub-message").value.trim();
+    let data;
+    if ($("sub-kind").value === "content") {
+      const file = $("sub-file").files[0];
+      if (!file) throw new Error("请选择内容文件");
+      const type = $("sub-type").value;
+      if (!type) throw new Error("请选择类型");
+      const q = new URLSearchParams({ type });
+      if (message) q.set("message", message);
+      data = await api(assetPath(id, "content") + "?" + q.toString(), { method: "POST", body: file });
+    } else {
+      let recipe;
+      try { recipe = JSON.parse($("sub-recipe").value); } catch (err) { throw new Error("配方不是合法 JSON：" + err.message); }
+      data = await api(assetPath(id, "recipe"), { method: "POST", json: { recipe, message } });
+    }
+    const detail = data.kind === "recipe"
+      ? "配方 · 重建哈希 " + (data.rebuild_hash || "").slice(0, 12)
+      : data.type + " · " + data.size + " B";
+    out.replaceChildren(el("p", { class: "ok" }, "已提交 " + data.asset + " → " + data.commit.sha.slice(0, 10) + "（" + detail + "）"));
+    refreshAll();
+    await selectAsset(id);
+  } catch (err) { showError(out, err); }
+}
+
+async function lockAsset(detail, out) {
+  out.replaceChildren(el("p", { class: "muted" }, "加锁中…"));
+  try {
+    const data = await api("/api/locks/" + encodeURIComponent(detail.id), { method: "PUT", json: { reason: $("lock-reason").value.trim() } });
+    out.replaceChildren(el("p", { class: "ok" }, "已锁定 " + data.lock.asset + "（持有人 " + data.lock.owner + "）"));
+    refreshAll();
+  } catch (err) { showError(out, err); }
+}
+
+async function unlockAsset(detail, out) {
+  out.replaceChildren(el("p", { class: "muted" }, "解锁中…"));
+  try {
+    const data = await api("/api/locks/" + encodeURIComponent(detail.id), { method: "DELETE" });
+    out.replaceChildren(el("p", { class: "ok" }, "已解锁 " + data.lock.asset + "（原持有人 " + data.lock.owner + "）"));
+    refreshAll();
+  } catch (err) { showError(out, err); }
+}
+
+async function openReview(detail, out) {
+  out.replaceChildren(el("p", { class: "muted" }, "发起审阅…"));
+  try {
+    const data = await api("/api/reviews", { method: "POST", json: {
+      asset: detail.id,
+      from: $("rev-from").value.trim() || "HEAD~1",
+      to: $("rev-to").value.trim() || "HEAD",
+      title: $("rev-title").value.trim(),
+    } });
+    out.replaceChildren(el("p", { class: "ok" }, "已发起审阅 " + data.review.id + "（" + data.review.from + ".." + data.review.to + "）"));
+    refreshAll();
+    selectReview(data.review.id);
+  } catch (err) { showError(out, err); }
+}
+
+async function mergeAsset(detail, out) {
+  const theirs = $("merge-theirs").value.trim();
+  if (!theirs) { showError(out, new Error("请填写要合并的版本（theirs）")); return; }
+  const body = { theirs };
+  const message = $("merge-message").value.trim();
+  if (message) body.message = message;
+  const review = $("merge-review").value.trim();
+  if (review) body.review = review;
+  out.replaceChildren(el("p", { class: "muted" }, "合并中…"));
+  try {
+    const data = await api(assetPath(detail.id, "merge"), { method: "POST", json: body });
+    const text = data.merged
+      ? "已合并（策略 " + data.strategy + "）→ " + data.commit.sha.slice(0, 10)
+      : "未产生新提交（策略 " + data.strategy + "）";
+    refreshAll();
+    await selectAsset(detail.id);
+    const fresh = $("write-out");
+    if (fresh) fresh.replaceChildren(el("p", { class: "ok" }, text));
+  } catch (err) {
+    if (err.data && err.data.conflicts) {
+      out.replaceChildren(el("p", { class: "err" }, err.message), el("pre", {}, JSON.stringify(err.data.conflicts, null, 2)));
+    } else showError(out, err);
+  }
+}
+
+// ---- 审阅详情 ----
+
+async function selectReview(id) {
+  currentReview = id;
+  const box = $("review-detail");
+  box.hidden = false;
+  box.replaceChildren(el("p", { class: "muted" }, "加载中…"));
+  try {
+    const data = await api("/api/reviews/" + encodeURIComponent(id));
+    renderReview(data.review);
+  } catch (err) {
+    box.replaceChildren(el("p", { class: "err" }, err.message));
+  }
+}
+
+function renderReview(r) {
+  const box = $("review-detail");
+  const out = el("div", {});
+  const noteInput = el("input", { placeholder: "评论内容", autocomplete: "off" });
+  const verdictNote = el("input", { placeholder: "结论说明（可选）", autocomplete: "off" });
+  const decision = r.decided_by
+    ? r.status + " · " + r.decided_by + " · " + r.decided_at + (r.decision_note ? " · " + r.decision_note : "")
+    : "";
+  const children = [
+    el("h2", {}, "审阅 " + r.id + "  ", el("span", { class: "badge" }, r.status)),
+    el("div", { class: "kvs" },
+      kv("资产", r.asset),
+      kv("范围", r.from + ".." + r.to),
+      kv("发起人", r.author),
+      kv("标题", r.title || ""),
+      kv("结论", decision)),
+    el("h3", {}, "评论（" + r.comments.length + "）"),
+  ];
+  for (const c of r.comments) {
+    children.push(el("div", { class: "row" },
+      el("span", { class: "name" }, c.author), el("span", { class: "meta" }, c.created), el("span", {}, c.body)));
+  }
+  if (r.status === "open") {
+    children.push(
+      el("div", { class: "row" }, noteInput, el("button", { onclick: () => commentReview(r.id, noteInput.value, out) }, "发表评论")),
+      el("div", { class: "row" }, verdictNote,
+        el("button", { onclick: () => decideReview(r.id, "approved", verdictNote.value, out) }, "批准"),
+        el("button", { onclick: () => decideReview(r.id, "rejected", verdictNote.value, out) }, "驳回")));
+  }
+  children.push(out);
+  box.replaceChildren(...children);
+}
+
+async function commentReview(id, body, out) {
+  if (!body.trim()) { showError(out, new Error("评论内容不能为空")); return; }
+  out.replaceChildren(el("p", { class: "muted" }, "提交评论…"));
+  try {
+    const data = await api("/api/reviews/" + encodeURIComponent(id) + "/comments", { method: "POST", json: { body } });
+    renderReview(data.review);
+    refreshAll();
+  } catch (err) { showError(out, err); }
+}
+
+async function decideReview(id, verdict, note, out) {
+  out.replaceChildren(el("p", { class: "muted" }, "提交结论…"));
+  try {
+    const data = await api("/api/reviews/" + encodeURIComponent(id) + "/decisions", { method: "POST", json: { verdict, note } });
+    renderReview(data.review);
+    refreshAll();
+  } catch (err) { showError(out, err); }
+}
+
 function refreshAll() {
   loadInfo();
   loadAssets();
@@ -323,12 +646,26 @@ function refreshAll() {
 }
 
 $("refresh").addEventListener("click", refreshAll);
-$("token-save").addEventListener("click", () => {
-  token = $("token-input").value.trim();
-  if (token) localStorage.setItem(tokenKey, token); else localStorage.removeItem(tokenKey);
-  $("token-bar").hidden = true;
+$("settings-toggle").addEventListener("click", () => {
+  const box = $("settings");
+  if (box.hidden) showSettings(); else box.hidden = true;
+});
+$("set-close").addEventListener("click", () => { $("settings").hidden = true; });
+$("set-save").addEventListener("click", () => {
+  token = $("set-token").value.trim();
+  writeToken = $("set-write-token").value.trim();
+  actor = $("set-actor").value.trim();
+  store(KEYS.token, token);
+  store(KEYS.write, writeToken);
+  store(KEYS.actor, actor);
+  $("settings").hidden = true;
+  loadInfo();
+  loadTypes();
   refreshAll();
 });
+$("sub-kind").addEventListener("change", syncSubmitKind);
+$("sub-submit").addEventListener("click", submitAsset);
+loadTypes();
 refreshAll();
 </script>
 </body>
@@ -341,8 +678,14 @@ refreshAll();
 @dataclass
 class _WebState:
     repo: Repo
+    root: Path
+    coord: str | None
     token: str | None
+    write_token: str | None
+    actor: str
+    max_upload_bytes: int
     verbose: bool
+    write_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _brief(repo: Repo, asset_id: str, rev: str) -> dict[str, Any]:
@@ -427,24 +770,125 @@ class _WebHandler(BaseHTTPRequestHandler):
         *,
         head_only: bool = False,
         headers: dict[str, str] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
-        self._json(status, {"error": code, "message": message}, head_only=head_only, headers=headers)
+        payload: dict[str, Any] = {"error": code, "message": message}
+        if extra:
+            payload.update(extra)
+        self._json(status, payload, head_only=head_only, headers=headers)
 
     def _method_not_allowed(self, allow: str, *, head_only: bool = False) -> None:
         self._error(
             405,
             "method_not_allowed",
-            f"不支持的方法 {self.command}（浏览服务只读）",
+            f"不支持的方法 {self.command}（该路径允许：{allow}）",
             head_only=head_only,
             headers={"Allow": allow},
         )
 
-    def _authorized(self) -> bool:
-        token = self.state.token
-        if not token:
-            return True
+    # ---- 鉴权与操作者 ----
+
+    def _token_matches(self, expected: str) -> bool:
         scheme, _, value = self.headers.get("Authorization", "").partition(" ")
-        return scheme.lower() == "bearer" and hmac.compare_digest(value.strip(), token)
+        return scheme.lower() == "bearer" and hmac.compare_digest(value.strip(), expected)
+
+    def _authorized(self) -> bool:
+        """读鉴权：配置了读令牌或写令牌时，携带其中任意一个即可。"""
+        candidates = [t for t in (self.state.token, self.state.write_token) if t]
+        if not candidates:
+            return True
+        return any(self._token_matches(t) for t in candidates)
+
+    def _write_authorized(self) -> bool:
+        """写鉴权：配置了写令牌则必须带写令牌；未配置时沿用读令牌。"""
+        expected = self.state.write_token or self.state.token
+        if not expected:
+            return True
+        return self._token_matches(expected)
+
+    def _actor(self, head_only: bool = False) -> str | None:
+        """请求头 X-ZCWT-Actor 优先，缺省用服务端默认操作者；不合法时已回 400 并返回 None。"""
+        actor = (self.headers.get(ACTOR_HEADER) or "").strip() or self.state.actor
+        if len(actor) > _MAX_ACTOR_LEN or any(ord(ch) < 32 for ch in actor):
+            self._error(400, "invalid_actor", "操作者名称不合法", head_only=head_only)
+            return None
+        return actor
+
+    def _repo_for(self, actor: str) -> Repo:
+        """按操作者构造 Repo：RBAC 与锁归属都按该操作者判定。"""
+        repo = Repo(self.state.root, actor=actor, coord=self.state.coord)
+        base = self.state.repo.coord_remote
+        if base is not None and repo.coord_remote is not None:
+            repo.coord_remote.token = base.token
+            repo.coord_remote.timeout = base.timeout
+        return repo
+
+    # ---- 请求体 ----
+
+    def _discard_body(self) -> None:
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return
+        try:
+            length = int(raw)
+        except ValueError:
+            return
+        if length <= 0:
+            return
+        if length > _DRAIN_LIMIT:
+            self.close_connection = True
+            return
+        remaining = length
+        while remaining > 0:
+            piece = self.rfile.read(min(65536, remaining))
+            if not piece:
+                break
+            remaining -= len(piece)
+
+    def _read_body(self, limit: int, head_only: bool = False) -> bytes | None:
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            self._error(411, "length_required", "缺少 Content-Length", head_only=head_only)
+            return None
+        try:
+            length = int(raw)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._error(400, "invalid_length", f"Content-Length 不合法：{raw!r}", head_only=head_only)
+            return None
+        if length > limit:
+            if length <= _DRAIN_LIMIT:
+                remaining = length
+                while remaining > 0:
+                    piece = self.rfile.read(min(65536, remaining))
+                    if not piece:
+                        break
+                    remaining -= len(piece)
+            self._error(413, "too_large", f"请求体 {length} 字节超过上限 {limit}", head_only=head_only)
+            return None
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self._error(400, "incomplete_body", "请求体不完整", head_only=head_only)
+            return None
+        return data
+
+    def _json_body(self, head_only: bool = False, limit: int = _MAX_JSON_BYTES) -> dict[str, Any] | None:
+        """读取 JSON 对象请求体；空请求体视为 {}；失败时已回错误响应并返回 None。"""
+        body = self._read_body(limit, head_only)
+        if body is None:
+            return None
+        if not body:
+            return {}
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._error(400, "invalid_json", f"请求体不是合法 JSON：{exc}", head_only=head_only)
+            return None
+        if not isinstance(payload, dict):
+            self._error(400, "invalid_request", "请求体必须是 JSON 对象", head_only=head_only)
+            return None
+        return payload
 
     # ---- 查询参数与错误映射 ----
 
@@ -475,6 +919,65 @@ class _WebHandler(BaseHTTPRequestHandler):
         else:
             self._error(500, "repo_error", message, head_only=head_only)
 
+    def _write_error(self, exc: Exception, head_only: bool = False) -> None:
+        """写操作异常 → HTTP 状态码与错误码。"""
+        if isinstance(exc, PermissionDenied):
+            self._error(403, "forbidden", str(exc), head_only=head_only)
+        elif isinstance(exc, CoordError):
+            self._error(502, "coord_error", str(exc), head_only=head_only)
+        elif isinstance(exc, ValidationError):
+            self._error(422, "validation_error", str(exc), head_only=head_only)
+        elif isinstance(exc, RegistryError):
+            self._error(422, "invalid_type", str(exc), head_only=head_only)
+        elif isinstance(exc, KernelRegistryError):
+            self._error(422, "kernel_error", str(exc), head_only=head_only)
+        elif isinstance(exc, DriverError):
+            self._error(422, "replay_error", str(exc), head_only=head_only)
+        elif isinstance(exc, LockError):
+            message = str(exc)
+            if "未锁定" in message:
+                self._error(404, "lock_not_found", message, head_only=head_only)
+            else:
+                self._error(409, "lock_held", message, head_only=head_only)
+        elif isinstance(exc, ReviewError):
+            message = str(exc)
+            if "不存在" in message:
+                self._error(404, "review_not_found", message, head_only=head_only)
+            elif "未知结论" in message:
+                self._error(400, "invalid_request", message, head_only=head_only)
+            elif "发起人" in message:
+                self._error(403, "forbidden", message, head_only=head_only)
+            else:
+                self._error(409, "review_conflict", message, head_only=head_only)
+        elif isinstance(exc, MergeConflict):
+            self._error(
+                409,
+                "merge_conflict",
+                str(exc),
+                head_only=head_only,
+                extra={"conflicts": exc.conflicts},
+            )
+        elif isinstance(exc, MergeError):
+            self._error(409, "merge_error", str(exc), head_only=head_only)
+        elif isinstance(exc, RepoError):
+            message = str(exc)
+            if message.startswith("未知版本"):
+                self._error(400, "unknown_rev", message, head_only=head_only)
+            elif "不存在" in message:
+                self._error(404, "asset_not_found", message, head_only=head_only)
+            elif "已被" in message and "锁定" in message:
+                self._error(409, "locked", message, head_only=head_only)
+            elif "没有变更可提交" in message:
+                self._error(409, "no_changes", message, head_only=head_only)
+            elif "重放未完成" in message:
+                self._error(422, "replay_error", message, head_only=head_only)
+            elif "asset id 不合法" in message:
+                self._error(400, "invalid_asset", message, head_only=head_only)
+            else:
+                self._error(500, "repo_error", message, head_only=head_only)
+        else:
+            self._error(500, "internal_error", str(exc), head_only=head_only)
+
     # ---- 路由 ----
 
     def _handle(self, method: str) -> None:
@@ -504,27 +1007,44 @@ class _WebHandler(BaseHTTPRequestHandler):
                 headers={"WWW-Authenticate": "Bearer"},
             )
             return
+        write = method not in ("GET", "HEAD")
+        if write and not self._write_authorized():
+            self._error(
+                401,
+                "write_unauthorized",
+                f"写操作需要写入令牌（{WRITE_TOKEN_ENV} 或 --write-token）",
+                head_only=head_only,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            return
+        if write:
+            # 单进程内串行写，避免并发提交争用 Git 索引
+            with self.state.write_lock:
+                self._route(method, path, head_only)
+        else:
+            self._route(method, path, head_only)
+
+    def _route(self, method: str, path: str, head_only: bool) -> None:
         if path == "/api/repo":
             if method not in ("GET", "HEAD"):
                 self._method_not_allowed("GET, HEAD", head_only=head_only)
                 return
             self._info(head_only)
+        elif path == "/api/types":
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            self._types(head_only)
         elif path == "/api/assets" or path.startswith("/api/assets/"):
             self._assets(method, path, head_only)
-        elif path == "/api/locks":
-            if method not in ("GET", "HEAD"):
-                self._method_not_allowed("GET, HEAD", head_only=head_only)
-                return
-            self._locks(head_only)
-        elif path == "/api/reviews":
-            if method not in ("GET", "HEAD"):
-                self._method_not_allowed("GET, HEAD", head_only=head_only)
-                return
-            self._reviews(head_only)
+        elif path == "/api/locks" or path.startswith("/api/locks/"):
+            self._locks(method, path, head_only)
+        elif path == "/api/reviews" or path.startswith("/api/reviews/"):
+            self._reviews(method, path, head_only)
         else:
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
 
-    # ---- 接口 ----
+    # ---- 读接口 ----
 
     def _info(self, head_only: bool) -> None:
         repo = self.state.repo
@@ -543,20 +1063,38 @@ class _WebHandler(BaseHTTPRequestHandler):
                 "assets": count,
                 "coord": repo.coord_remote.url if repo.coord_remote is not None else None,
                 "token_required": bool(self.state.token),
+                "write_token_required": bool(self.state.write_token or self.state.token),
+                "separate_write_token": bool(
+                    self.state.write_token and self.state.write_token != self.state.token
+                ),
+                "default_actor": self.state.actor,
             },
             head_only=head_only,
         )
 
+    def _types(self, head_only: bool) -> None:
+        reg = self.state.repo.registry
+        items = []
+        for type_id in reg.types():
+            desc = reg.get(type_id)
+            items.append(
+                {
+                    "id": type_id,
+                    "parent": desc.parent,
+                    "mode": reg.effective_mode(type_id),
+                    "facets": list(reg.effective_facets(type_id)),
+                    "merge": reg.effective_merge(type_id),
+                }
+            )
+        self._json(200, {"types": items}, head_only=head_only)
+
     def _assets(self, method: str, path: str, head_only: bool) -> None:
-        if method not in ("GET", "HEAD"):
-            self._method_not_allowed("GET, HEAD", head_only=head_only)
-            return
         rest = path[len("/api/assets") :]
-        if rest in ("", "/"):
-            self._list(head_only)
-            return
         parts = [unquote(part) for part in rest.split("/") if part]
         if not parts:
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
             self._list(head_only)
             return
         asset = parts[0]
@@ -564,20 +1102,42 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._error(400, "invalid_asset", f"资产 id 不合法：{asset!r}", head_only=head_only)
             return
         if len(parts) == 1:
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
             self._detail(asset, head_only)
             return
         action = parts[1]
-        if len(parts) > 2 or action not in ("log", "diff", "verify", "content"):
+        if len(parts) > 2 or action not in ("log", "diff", "verify", "content", "recipe", "merge"):
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
             return
-        if action == "log":
-            self._log(asset, head_only)
-        elif action == "diff":
-            self._diff(asset, head_only)
-        elif action == "verify":
-            self._verify(asset, head_only)
+        if action == "content":
+            if method in ("GET", "HEAD"):
+                self._content(asset, head_only)
+            elif method == "POST":
+                self._commit_content(asset, head_only)
+            else:
+                self._method_not_allowed("GET, HEAD, POST", head_only=head_only)
+        elif action == "recipe":
+            if method == "POST":
+                self._commit_recipe(asset, head_only)
+            else:
+                self._method_not_allowed("POST", head_only=head_only)
+        elif action == "merge":
+            if method == "POST":
+                self._merge(asset, head_only)
+            else:
+                self._method_not_allowed("POST", head_only=head_only)
         else:
-            self._content(asset, head_only)
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            if action == "log":
+                self._log(asset, head_only)
+            elif action == "diff":
+                self._diff(asset, head_only)
+            else:
+                self._verify(asset, head_only)
 
     def _list(self, head_only: bool) -> None:
         repo = self.state.repo
@@ -765,7 +1325,32 @@ class _WebHandler(BaseHTTPRequestHandler):
                         self.close_connection = True
                         break
 
-    def _locks(self, head_only: bool) -> None:
+    def _locks(self, method: str, path: str, head_only: bool) -> None:
+        rest = path[len("/api/locks") :]
+        if rest in ("", "/"):
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            self._list_locks(head_only)
+            return
+        parts = [unquote(part) for part in rest.split("/") if part]
+        if len(parts) != 1:
+            self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
+            return
+        asset = parts[0]
+        if not ASSET_ID_RE.match(asset):
+            self._error(400, "invalid_asset", f"资产 id 不合法：{asset!r}", head_only=head_only)
+            return
+        if method == "PUT":
+            self._lock_asset(asset, head_only)
+        elif method == "DELETE":
+            self._unlock_asset(asset, head_only)
+        elif method in ("GET", "HEAD"):
+            self._get_lock(asset, head_only)
+        else:
+            self._method_not_allowed("GET, HEAD, PUT, DELETE", head_only=head_only)
+
+    def _list_locks(self, head_only: bool) -> None:
         repo = self.state.repo
         if repo.coord_remote is not None:
             try:
@@ -778,7 +1363,62 @@ class _WebHandler(BaseHTTPRequestHandler):
         locks = [lock.to_dict() for lock in repo.locks_store.all()]
         self._json(200, {"source": "local", "locks": locks}, head_only=head_only)
 
-    def _reviews(self, head_only: bool) -> None:
+    def _get_lock(self, asset: str, head_only: bool) -> None:
+        repo = self.state.repo
+        if repo.coord_remote is not None:
+            try:
+                lock = repo.coord_remote.get_lock(asset)
+            except CoordError as exc:
+                self._error(502, "coord_error", str(exc), head_only=head_only)
+                return
+            source = "remote"
+        else:
+            lock = repo.locks_store.get(asset)
+            source = "local"
+        if lock is None:
+            self._error(404, "lock_not_found", f"资产 {asset} 未锁定", head_only=head_only)
+            return
+        self._json(200, {"source": source, "lock": lock.to_dict()}, head_only=head_only)
+
+    def _reviews(self, method: str, path: str, head_only: bool) -> None:
+        rest = path[len("/api/reviews") :]
+        if rest in ("", "/"):
+            if method in ("GET", "HEAD"):
+                self._list_reviews(head_only)
+            elif method == "POST":
+                self._open_review(head_only)
+            else:
+                self._method_not_allowed("GET, HEAD, POST", head_only=head_only)
+            return
+        parts = [unquote(part) for part in rest.split("/") if part]
+        if not parts or len(parts) > 2:
+            self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
+            return
+        review_id = parts[0]
+        if not _REVIEW_ID_RE.match(review_id):
+            self._error(400, "invalid_request", f"审阅 id 不合法：{review_id!r}", head_only=head_only)
+            return
+        if len(parts) == 1:
+            if method in ("GET", "HEAD"):
+                self._get_review(review_id, head_only)
+            else:
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+            return
+        action = parts[1]
+        if action == "comments":
+            if method == "POST":
+                self._comment_review(review_id, head_only)
+            else:
+                self._method_not_allowed("POST", head_only=head_only)
+        elif action == "decisions":
+            if method == "POST":
+                self._decide_review(review_id, head_only)
+            else:
+                self._method_not_allowed("POST", head_only=head_only)
+        else:
+            self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
+
+    def _list_reviews(self, head_only: bool) -> None:
         status = (self._query().get("status") or [""])[0].strip() or None
         if status is not None and status not in _REVIEW_STATUSES:
             self._error(
@@ -808,6 +1448,260 @@ class _WebHandler(BaseHTTPRequestHandler):
             head_only=head_only,
         )
 
+    def _get_review(self, review_id: str, head_only: bool) -> None:
+        repo = self.state.repo
+        try:
+            if repo.coord_remote is not None:
+                review = repo.coord_remote.get_review(review_id)
+                source = "remote"
+            else:
+                review = repo.reviews().get(review_id)
+                source = "local"
+        except ReviewError as exc:
+            self._error(404, "review_not_found", str(exc), head_only=head_only)
+            return
+        except CoordError as exc:
+            self._error(502, "coord_error", str(exc), head_only=head_only)
+            return
+        self._json(200, {"source": source, "review": review.to_dict()}, head_only=head_only)
+
+    # ---- 写接口 ----
+
+    def _lock_asset(self, asset: str, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        body = self._json_body(head_only)
+        if body is None:
+            return
+        reason = body.get("reason", "")
+        if not isinstance(reason, str):
+            self._error(400, "invalid_request", "reason 必须是字符串", head_only=head_only)
+            return
+        try:
+            repo = self._repo_for(actor)
+            lock = repo.lock_asset(asset, reason)
+        except Exception as exc:  # noqa: BLE001 - 统一映射为 HTTP 错误
+            self._write_error(exc, head_only)
+            return
+        self._json(200, {"lock": lock.to_dict(), "actor": actor}, head_only=head_only)
+
+    def _unlock_asset(self, asset: str, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        self._discard_body()
+        try:
+            repo = self._repo_for(actor)
+            lock = repo.unlock_asset(asset)
+        except Exception as exc:  # noqa: BLE001
+            self._write_error(exc, head_only)
+            return
+        self._json(200, {"lock": lock.to_dict(), "actor": actor}, head_only=head_only)
+
+    def _open_review(self, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        body = self._json_body(head_only)
+        if body is None:
+            return
+        asset = body.get("asset", "")
+        rev_from = body.get("from", "HEAD~1")
+        rev_to = body.get("to", "HEAD")
+        title = body.get("title", "")
+        for name, value in (("asset", asset), ("from", rev_from), ("to", rev_to), ("title", title)):
+            if not isinstance(value, str):
+                self._error(400, "invalid_request", f"{name} 必须是字符串", head_only=head_only)
+                return
+        asset = asset.strip()
+        rev_from = rev_from.strip() or "HEAD~1"
+        rev_to = rev_to.strip() or "HEAD"
+        if not asset:
+            self._error(400, "invalid_request", "发起审阅需要 asset", head_only=head_only)
+            return
+        if not ASSET_ID_RE.match(asset):
+            self._error(400, "invalid_asset", f"资产 id 不合法：{asset!r}", head_only=head_only)
+            return
+        try:
+            repo = self._repo_for(actor)
+            review = repo.reviews().open(actor, asset, rev_from, rev_to, title)
+        except Exception as exc:  # noqa: BLE001
+            self._write_error(exc, head_only)
+            return
+        self._json(201, {"review": review.to_dict()}, head_only=head_only)
+
+    def _comment_review(self, review_id: str, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        body = self._json_body(head_only)
+        if body is None:
+            return
+        text = body.get("body")
+        if not isinstance(text, str):
+            self._error(400, "invalid_request", "body 必须是字符串", head_only=head_only)
+            return
+        if not text.strip():
+            self._error(400, "invalid_request", "评论内容不能为空", head_only=head_only)
+            return
+        try:
+            repo = self._repo_for(actor)
+            review = repo.reviews().comment(actor, review_id, text)
+        except Exception as exc:  # noqa: BLE001
+            self._write_error(exc, head_only)
+            return
+        self._json(200, {"review": review.to_dict()}, head_only=head_only)
+
+    def _decide_review(self, review_id: str, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        body = self._json_body(head_only)
+        if body is None:
+            return
+        verdict = body.get("verdict")
+        note = body.get("note", "")
+        if not isinstance(verdict, str):
+            self._error(400, "invalid_request", "verdict 必须是字符串", head_only=head_only)
+            return
+        if not isinstance(note, str):
+            self._error(400, "invalid_request", "note 必须是字符串", head_only=head_only)
+            return
+        if verdict not in VERDICTS:
+            self._error(
+                400,
+                "invalid_request",
+                f"verdict 只能是 {' / '.join(VERDICTS)}",
+                head_only=head_only,
+            )
+            return
+        try:
+            repo = self._repo_for(actor)
+            review = repo.reviews().decide(actor, review_id, verdict, note)
+        except Exception as exc:  # noqa: BLE001
+            self._write_error(exc, head_only)
+            return
+        self._json(200, {"review": review.to_dict()}, head_only=head_only)
+
+    def _commit_content(self, asset: str, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        query = self._query()
+        type_id = (query.get("type") or [""])[0].strip()
+        if not type_id:
+            self._error(400, "invalid_request", "缺少查询参数 type", head_only=head_only)
+            return
+        message = (query.get("message") or [""])[0].strip() or f"提交资产 {asset}"
+        data = self._read_body(self.state.max_upload_bytes, head_only)
+        if data is None:
+            return
+        try:
+            repo = self._repo_for(actor)
+            info = repo.commit_content(asset, data, type_id, message)
+            brief = _brief(repo, asset, "HEAD")
+        except Exception as exc:  # noqa: BLE001
+            self._write_error(exc, head_only)
+            return
+        self._json(
+            201,
+            {
+                "asset": asset,
+                "kind": "content",
+                "type": info.type,
+                "commit": {"sha": info.sha, "message": info.message},
+                "oid": brief["oid"],
+                "size": brief["size"],
+            },
+            head_only=head_only,
+        )
+
+    def _commit_recipe(self, asset: str, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        body = self._json_body(head_only)
+        if body is None:
+            return
+        recipe = body.get("recipe")
+        message = body.get("message", "")
+        if not isinstance(recipe, dict):
+            self._error(400, "invalid_request", "recipe 必须是 JSON 对象", head_only=head_only)
+            return
+        if not isinstance(message, str):
+            self._error(400, "invalid_request", "message 必须是字符串", head_only=head_only)
+            return
+        message = message.strip() or f"提交资产 {asset}"
+        try:
+            repo = self._repo_for(actor)
+            kernel = kernel_for(recipe)
+            info = repo.commit_asset(asset, recipe, kernel, message)
+            brief = _brief(repo, asset, "HEAD")
+        except Exception as exc:  # noqa: BLE001
+            self._write_error(exc, head_only)
+            return
+        self._json(
+            201,
+            {
+                "asset": asset,
+                "kind": "recipe",
+                "type": None,
+                "commit": {"sha": info.sha, "message": info.message},
+                "oid": brief["oid"],
+                "size": brief["size"],
+                "rebuild_hash": info.rebuild_hash,
+            },
+            head_only=head_only,
+        )
+
+    def _merge(self, asset: str, head_only: bool) -> None:
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        body = self._json_body(head_only)
+        if body is None:
+            return
+        theirs = body.get("theirs")
+        message = body.get("message", "")
+        base = body.get("base")
+        review_id = body.get("review")
+        if not isinstance(theirs, str) or not theirs.strip():
+            self._error(400, "invalid_request", "缺少 theirs（要合并的版本）", head_only=head_only)
+            return
+        for name, value in (("message", message), ("base", base), ("review", review_id)):
+            if value is not None and not isinstance(value, str):
+                self._error(400, "invalid_request", f"{name} 必须是字符串", head_only=head_only)
+                return
+        theirs = theirs.strip()
+        message = (message or "").strip() or f"合并 {theirs} 到 {asset}"
+        base = (base or "").strip() or None
+        review_id = (review_id or "").strip() or None
+        try:
+            repo = self._repo_for(actor)
+            outcome = merge_asset(repo, asset, theirs, message, base=base, review_id=review_id)
+        except Exception as exc:  # noqa: BLE001
+            self._write_error(exc, head_only)
+            return
+        self._json(
+            200,
+            {
+                "asset": asset,
+                "merged": outcome.merged,
+                "strategy": outcome.strategy,
+                "base": outcome.base,
+                "ours": outcome.ours,
+                "theirs": outcome.theirs,
+                "commit": (
+                    {"sha": outcome.commit.sha, "message": outcome.commit.message}
+                    if outcome.commit is not None
+                    else None
+                ),
+                "conflicts": list(outcome.conflicts),
+            },
+            head_only=head_only,
+        )
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         self._handle("GET")
 
@@ -828,7 +1722,7 @@ class _WebHandler(BaseHTTPRequestHandler):
 
 
 class RepoWebServer:
-    """把本地仓库以只读 HTTP JSON API 与单页网页提供。"""
+    """把本地仓库以 HTTP JSON API（读 + 写）与单页网页提供。"""
 
     def __init__(
         self,
@@ -837,15 +1731,44 @@ class RepoWebServer:
         port: int = DEFAULT_PORT,
         *,
         token: str | None = None,
+        write_token: str | None = None,
+        actor: str | None = None,
         coord: str | None = None,
+        max_upload_bytes: int = MAX_UPLOAD_BYTES,
         verbose: bool = False,
     ) -> None:
+        if max_upload_bytes < 1:
+            raise ValueError("max_upload_bytes 必须为正整数")
         self.repo = Repo(root, coord=coord)
-        self._state = _WebState(repo=self.repo, token=token or None, verbose=verbose)
+        coord_url = self.repo.coord_remote.url if self.repo.coord_remote is not None else None
+        default_actor = (actor or "").strip() or os.environ.get("ZCWT_USER") or "local"
+        self._state = _WebState(
+            repo=self.repo,
+            root=self.repo.root,
+            coord=coord_url,
+            token=token or None,
+            write_token=write_token or None,
+            actor=default_actor,
+            max_upload_bytes=max_upload_bytes,
+            verbose=verbose,
+        )
         self._host = host
         self._port = port
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    @property
+    def actor(self) -> str:
+        """未带 X-ZCWT-Actor 请求头时的默认操作者。"""
+        return self._state.actor
+
+    @property
+    def token_required(self) -> bool:
+        return bool(self._state.token)
+
+    @property
+    def write_token_required(self) -> bool:
+        return bool(self._state.write_token or self._state.token)
 
     def _build(self) -> ThreadingHTTPServer:
         handler = functools.partial(_WebHandler, state=self._state)

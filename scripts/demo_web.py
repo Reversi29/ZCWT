@@ -1,35 +1,78 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""仓库浏览服务演示：只读 JSON API、单页网页、日志 / diff / 校验 / 下载、锁与审阅。"""
+"""仓库服务演示：读（JSON API、单页网页、日志 / diff / 校验 / 下载、锁与审阅）与
+写（写令牌、操作者头、加锁 / 解锁、提交内容与配方、发起审阅、评论、结论、合并）。"""
 
 from __future__ import annotations
 
+import http.client
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from zcwt.core.repo import Repo  # noqa: E402
 from zcwt.core.web import RepoWebServer  # noqa: E402
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel  # noqa: E402
+from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, cylinder_ir  # noqa: E402
+
+READ_TOKEN = "read"
+WRITE_TOKEN = "write"
 
 
-def _get(url: str, raw: bool = False):
-    with urllib.request.urlopen(url, timeout=5) as resp:
+def _get(url: str, token: str | None = None, raw: bool = False):
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=5) as resp:
         body = resp.read()
         return resp.status, (body if raw else json.loads(body.decode("utf-8")))
+
+
+def _call(server, method: str, path: str, payload: dict | None = None, data: bytes | None = None,
+          actor: str = "alice", token: str = WRITE_TOKEN):
+    """写请求：带写令牌与操作者头，返回 (状态码, JSON)。"""
+    headers = {"Authorization": f"Bearer {token}", "X-ZCWT-Actor": actor}
+    body = data
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
+    finally:
+        conn.close()
+
+
+def _git(root, *args: str) -> None:
+    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip())
 
 
 def main() -> None:
     base = Path(tempfile.mkdtemp(prefix="zcwt-demo-web-"))
     try:
         repo = Repo.init(base / "repo", actor="alice")
+        (repo.root / "members.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "members": {"alice": "owner", "bob": "maintainer", "carol": "contributor", "dave": "viewer"},
+                }
+            ),
+            encoding="utf-8",
+        )
         driver = CylinderDriver()
         kernel = CylinderKernel()
         native = base / "cyl.json"
@@ -38,44 +81,106 @@ def main() -> None:
         native.write_text(json.dumps({"radius": 12, "height": 20}), encoding="utf-8")
         repo.commit_asset("cyl-001", driver.extract(str(native)), kernel, "feat: 半径 10 → 12")
         repo.commit_content("paper-001", "# 标题\n\n正文。\n".encode("utf-8"), "text", "feat: 论文初稿")
-        repo.lock_asset("cyl-001", "改半径")
-        repo.reviews().open("alice", "cyl-001", "HEAD~1", "HEAD", "初审")
 
-        server = RepoWebServer(repo.root, port=0).start()
+        # 在 topic 分支上改论文并新增一个资产，在 master 上改同一篇论文的另一处，稍后经 API 三路合并
+        _git(repo.root, "checkout", "-b", "topic")
+        Repo(repo.root, actor="alice").commit_content("paper-001", "# 标题\n\n正文。\n\n附录。\n".encode("utf-8"), "text", "docs: 补附录")
+        Repo(repo.root, actor="alice").commit_content("paper-002", "# 附录\n\n补充材料。\n".encode("utf-8"), "text", "feat: 附录")
+        _git(repo.root, "checkout", "master")
+        repo.commit_content("paper-001", "# 新标题\n\n正文。\n".encode("utf-8"), "text", "docs: 改标题")
+
+        server = RepoWebServer(repo.root, port=0, token=READ_TOKEN, write_token=WRITE_TOKEN, actor="alice").start()
         try:
-            print(f"浏览服务：{server.url}")
+            print(f"仓库服务：{server.url}")
             status, html = _get(server.url + "/", raw=True)
             print(f"网页：HTTP {status}，{len(html)} 字节")
 
-            status, info = _get(server.url + "/api/repo")
-            print(f"概况：仓库 {info['repo']}  分支 {info['branch']}  HEAD {info['head'][:12]}  资产 {info['assets']}")
+            status, info = _get(server.url + "/api/repo", token=READ_TOKEN)
+            print(f"概况：仓库 {info['repo']}  分支 {info['branch']}  HEAD {info['head'][:12]}  资产 {info['assets']}"
+                  f"  写鉴权独立写令牌={info['separate_write_token']}  默认操作者 {info['default_actor']}")
 
-            status, data = _get(server.url + "/api/assets")
+            status, data = _get(server.url + "/api/assets", token=READ_TOKEN)
             for item in data["assets"]:
                 kind = item["kind"] if item["kind"] == "recipe" else item["type"]
                 print(f"  资产 {item['id']:<12} {kind:<8} {item['size']} 字节")
 
-            status, log = _get(server.url + "/api/assets/cyl-001/log")
+            status, log = _get(server.url + "/api/assets/cyl-001/log", token=READ_TOKEN)
             print("日志：", [c["message"] for c in log["commits"]])
 
-            status, diff = _get(server.url + "/api/assets/cyl-001/diff")
+            status, diff = _get(server.url + "/api/assets/cyl-001/diff", token=READ_TOKEN)
             d = diff["diff"]
             print(f"diff：{diff['from'][:8]} → {diff['to']}  策略 {d.get('strategy', 'ir')}  共 {d['summary']['total']} 项")
             for change in d["changes"]:
                 print("   ", json.dumps(change, ensure_ascii=False))
 
-            status, verify = _get(server.url + "/api/assets/cyl-001/verify")
+            status, verify = _get(server.url + "/api/assets/cyl-001/verify", token=READ_TOKEN)
             print(f"校验 cyl-001：ok={verify['ok']}  重放={verify['rebuild_hash'][:23]}…")
-            status, verify = _get(server.url + "/api/assets/paper-001/verify")
+            status, verify = _get(server.url + "/api/assets/paper-001/verify", token=READ_TOKEN)
             print(f"校验 paper-001：ok={verify['ok']}  快照={verify['stored_hash'][:23]}…")
 
-            status, content = _get(server.url + "/api/assets/paper-001/content", raw=True)
+            status, content = _get(server.url + "/api/assets/paper-001/content", token=READ_TOKEN, raw=True)
             print("下载 paper-001：", content.decode("utf-8").replace("\n", "⏎"))
 
-            status, locks = _get(server.url + "/api/locks")
+            status, types = _get(server.url + "/api/types", token=READ_TOKEN)
+            print("类型：", [f"{t['id']}({t['mode']}/{t['merge']})" for t in types["types"]])
+
+            print("— 写操作（写令牌 + X-ZCWT-Actor）—")
+
+            # 读令牌不能写
+            status, err = _call(server, "POST", "/api/reviews", {"asset": "paper-001"}, token=READ_TOKEN)
+            print(f"用读令牌发起审阅：HTTP {status} {err['error']}")
+
+            # 加锁 / 查询 / 越权
+            status, data = _call(server, "PUT", "/api/locks/cyl-001", {"reason": "写第三章"})
+            print(f"加锁 cyl-001：HTTP {status}  持有人 {data['lock']['owner']}  原因 {data['lock']['reason']}")
+            status, data = _get(server.url + "/api/locks/cyl-001", token=READ_TOKEN)
+            print(f"查锁：HTTP {status}  {data['source']}  {data['lock']['owner']} · {data['lock']['reason']}")
+            status, err = _call(server, "PUT", "/api/locks/cyl-001", {"reason": "抢锁"}, actor="carol")
+            print(f"carol 再锁 cyl-001：HTTP {status} {err['error']}（{err['message']}）")
+
+            # 提交内容（viewer 无权）
+            status, err = _call(server, "POST", "/api/assets/paper-003/content?type=text", data=b"x", actor="dave")
+            print(f"dave（viewer）提交内容：HTTP {status} {err['error']}")
+            status, data = _call(server, "POST", f"/api/assets/paper-003/content?type=text&message={quote('feat: 第三篇')}",
+                                 data="# 第三篇\n".encode("utf-8"))
+            print(f"提交内容 paper-003：HTTP {status}  → {data['commit']['sha'][:10]}  {data['size']} 字节")
+
+            # 提交配方
+            status, data = _call(server, "POST", "/api/assets/cyl-002/recipe",
+                                 {"recipe": cylinder_ir(10, 20, asset_id="cyl-002"), "message": "feat: 新圆柱"})
+            print(f"提交配方 cyl-002：HTTP {status}  → {data['commit']['sha'][:10]}  重放 {data['rebuild_hash'][:23]}…")
+
+            # 审阅：发起 → 评论 → 结论
+            status, data = _call(server, "POST", "/api/reviews",
+                                 {"asset": "paper-003", "from": "HEAD~1", "to": "HEAD", "title": "第三篇审阅"})
+            rid = data["review"]["id"]
+            print(f"发起审阅：HTTP {status}  {rid}  {data['review']['status']}  发起人 {data['review']['author']}")
+            status, err = _call(server, "POST", f"/api/reviews/{rid}/decisions", {"verdict": "approved"}, actor="alice")
+            print(f"发起人自己批准：HTTP {status} {err['error']}（{err['message']}）")
+            status, data = _call(server, "POST", f"/api/reviews/{rid}/comments", {"body": "没问题"}, actor="bob")
+            print(f"bob 评论：HTTP {status}  评论 {len(data['review']['comments'])} 条")
+            status, data = _call(server, "POST", f"/api/reviews/{rid}/decisions",
+                                 {"verdict": "approved", "note": "通过"}, actor="bob")
+            print(f"bob 批准：HTTP {status}  {data['review']['status']}  结论人 {data['review']['decided_by']}")
+
+            # 合并 topic → master（文本行级三路合并）
+            status, data = _call(server, "POST", "/api/assets/paper-001/merge", {"theirs": "topic", "message": "合并 topic"})
+            if status != 200:
+                print(f"合并 topic 到 master：HTTP {status}  {data}")
+            else:
+                print(f"合并 topic 到 master：HTTP {status}  merged={data['merged']}  策略 {data['strategy']}"
+                      f"  提交 {data['commit']['sha'][:10] if data['commit'] else None}")
+                status, content = _get(server.url + "/api/assets/paper-001/content", token=READ_TOKEN, raw=True)
+                print("合并后 paper-001：", content.decode("utf-8").replace("\n", "⏎"))
+
+            # 解锁
+            status, data = _call(server, "DELETE", "/api/locks/cyl-001")
+            print(f"解锁 cyl-001：HTTP {status}  原持有人 {data['lock']['owner']}")
+
+            status, locks = _get(server.url + "/api/locks", token=READ_TOKEN)
             print("锁：", [(item["asset"], item["owner"], item["reason"]) for item in locks["locks"]])
-            status, reviews = _get(server.url + "/api/reviews")
-            print("审阅：", [(item["id"], item["asset"], item["status"]) for item in reviews["reviews"]])
+            status, reviews = _get(server.url + "/api/reviews", token=READ_TOKEN)
+            print("审阅：", [(item["id"], item["asset"], item["status"], item["decided_by"]) for item in reviews["reviews"]])
         finally:
             server.stop()
         print("演示完成。")

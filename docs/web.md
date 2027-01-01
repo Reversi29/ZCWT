@@ -1,31 +1,57 @@
-# 仓库浏览服务（M8 雏形）
+# 仓库服务（M8 雏形）
 
-把本地仓库以**只读 HTTP JSON API + 内嵌单页网页**提供出来，方便在浏览器或脚本里查看：
-资产列表与详情、提交历史、语义 diff、校验结果、快照下载，以及锁表与审阅表。
+把本地仓库以 **HTTP JSON API + 内嵌单页网页** 提供出来，在浏览器或脚本里查看与修改：
+资产列表与详情、提交历史、语义 diff、校验结果、快照下载，锁表与审阅表，以及
+加锁 / 解锁、发起审阅、评论、结论、提交内容、提交配方、合并到 HEAD。
 
 - 实现：`src/zcwt/core/web.py`（`RepoWebServer`），基于标准库 `ThreadingHTTPServer`，无第三方依赖。
-- 仓库读辅助：`Repo` 新增 `has_rev` / `has_commits` / `head` / `branch` / `assets`。
-- 只读：所有接口只接受 `GET` / `HEAD`，写操作仍走 CLI / SDK。
+- 读接口只接受 `GET` / `HEAD`，写接口接受 `POST` / `PUT` / `DELETE`；写接口都走仓库 RBAC（见第 4 节）。
 - 默认只监听 `127.0.0.1:8788`；对外提供服务时请放在 TLS 反向代理之后。
+- 接口版本 `API_VERSION = "0.2"`（`/api/repo` 的 `version` 字段）。
 
 ## 1. 启动
 
 ```sh
-python3 -m zcwt.cli -C <repo> serve [--host 127.0.0.1] [--port 8788] [--token s3cret] [--verbose]
+python3 -m zcwt.cli -C <repo> serve [--host 127.0.0.1] [--port 8788] \
+    [--token s3cret] [--write-token w3cret] [--actor alice] [--max-upload 67108864] [--verbose]
 python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与审阅读协调服务
 ```
 
-- `--port 0` 取随机空闲端口（测试用）；启动行会打印实际地址。
-- `--token` 缺省取环境变量 `ZCWT_CAS_TOKEN`；开启后 `/api/*` 需要 `Authorization: Bearer <token>`。
-- `--coord` 缺省取环境变量 `ZCWT_COORD_REMOTE`；协调服务的 token 同样取 `ZCWT_CAS_TOKEN`。
+| 选项 | 环境变量 | 说明 |
+| --- | --- | --- |
+| `--host` / `--port` | — | 监听地址，缺省 `127.0.0.1:8788`；`--port 0` 取随机空闲端口（测试用），启动行打印实际地址 |
+| `--token` | `ZCWT_CAS_TOKEN` | 读取令牌；开启后 `/api/*` 需要 `Authorization: Bearer <token>` |
+| `--write-token` | `ZCWT_WEB_WRITE_TOKEN` | 写入令牌；开启后写接口（POST / PUT / DELETE）必须带它，读接口也接受它 |
+| `--actor` | `ZCWT_USER` | 默认操作者（请求没带 `X-ZCWT-Actor` 时使用）；都没有则为 `local` |
+| `--max-upload` | — | 上传请求体上限（字节），缺省 64 MiB（`MAX_UPLOAD_BYTES`）；小于 1 拒绝启动 |
+| `--coord` | `ZCWT_COORD_REMOTE` | 协调服务地址；协调服务的 token 同样取 `ZCWT_CAS_TOKEN` |
+
 - 仓库路径来自全局 `-C/--repo`；目录不是 ZCWT 仓库时启动失败（`RepoError`）。
+- 启动行会打印：地址、仓库、协调服务、读鉴权（开启 / 关闭）、写鉴权（独立写令牌 / 与读令牌相同 / 沿用读令牌 / 关闭）、默认操作者。
+
+### 1.1 令牌规则
+
+| 读令牌 `--token` | 写令牌 `--write-token` | 读接口接受 | 写接口接受 |
+| --- | --- | --- | --- |
+| 未设 | 未设 | 无需令牌 | 无需令牌 |
+| 设了 | 未设 | 读令牌 | 读令牌（沿用） |
+| 设了 | 设了（相同） | 两者皆可 | 读令牌 |
+| 设了 | 设了（不同） | 读令牌或写令牌 | 只有写令牌 |
+| 未设 | 设了 | 读令牌或写令牌 | 只有写令牌 |
+
+- 读鉴权失败：401 `unauthorized`；写鉴权失败：401 `write_unauthorized`；两者都带 `WWW-Authenticate: Bearer`。
+- 令牌比较用 `hmac.compare_digest`；令牌是共享口令，不是每用户登录（见第 6 节）。
+- 网页本身是不含仓库数据的静态壳子：开启令牌后页面照常打开，接口返回 401 时自动弹出设置栏。
 
 ## 2. 接口
+
+### 2.1 读接口
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/` | 内嵌单页网页（不含仓库数据） |
-| GET | `/api/repo` | 仓库概况：名称、分支、HEAD、资产数、协调服务、是否需要 token |
+| GET | `/api/repo` | 仓库概况：名称、分支、HEAD、资产数、协调服务、鉴权要求、默认操作者 |
+| GET | `/api/types` | 类型注册表：`id` / `parent` / 生效 `mode` / `facets` / `merge` |
 | GET | `/api/assets[?rev=HEAD]` | 资产列表：`id` / `kind` / `type` / `oid` / `size` |
 | GET | `/api/assets/<id>[?rev=HEAD]` | 资产详情：`kind`、`pointer`、`meta`、`recipe` |
 | GET | `/api/assets/<id>/log[?limit=20]` | 该资产的提交历史（`limit` 1..200） |
@@ -33,41 +59,114 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 | GET | `/api/assets/<id>/verify[?rev=HEAD]` | 校验：内容资产流式校验快照，配方资产重放配方 |
 | GET | `/api/assets/<id>/content[?rev=HEAD]` | 流式下载快照内容（先整份校验，再逐块写出） |
 | GET | `/api/locks` | 锁表（`source: local \| remote`） |
+| GET | `/api/locks/<asset>` | 单个资产的锁（`source`、`lock`；未锁 404 `lock_not_found`） |
 | GET | `/api/reviews[?status=open\|approved\|rejected]` | 审阅表（`source: local \| remote`） |
+| GET | `/api/reviews/<id>` | 单条审阅（`source`、`review`；不存在 404 `review_not_found`） |
 
 `rev` 可以是任何 Git 版本（`HEAD`、`HEAD~2`、提交 sha、分支名）；缺省 `HEAD`。
 
-### 2.1 响应约定
+### 2.2 写接口
+
+| 方法 | 路径 | 请求体 | 成功响应 |
+| --- | --- | --- | --- |
+| PUT | `/api/locks/<asset>` | JSON `{"reason": "…"}`（可空） | 200 `{"lock", "actor"}` |
+| DELETE | `/api/locks/<asset>` | 无 | 200 `{"lock", "actor"}`（被释放的锁） |
+| POST | `/api/reviews` | JSON `{"asset", "from", "to", "title"}` | 201 `{"review"}` |
+| POST | `/api/reviews/<id>/comments` | JSON `{"body"}` | 200 `{"review"}` |
+| POST | `/api/reviews/<id>/decisions` | JSON `{"verdict": "approved" \| "rejected", "note"}` | 200 `{"review"}` |
+| POST | `/api/assets/<id>/content?type=<类型>&message=<说明>` | 原始字节（任意 `Content-Type`） | 201 `{"asset", "kind": "content", "type", "commit": {"sha", "message"}, "oid", "size"}` |
+| POST | `/api/assets/<id>/recipe` | JSON `{"recipe": {...}, "message": "…"}` | 201 `{"asset", "kind": "recipe", "type": null, "commit", "oid", "size", "rebuild_hash"}` |
+| POST | `/api/assets/<id>/merge` | JSON `{"theirs", "message", "base", "review"}` | 200 `{"asset", "merged", "strategy", "base", "ours", "theirs", "commit", "conflicts"}` |
+
+约定：
+
+- **操作者**：取请求头 `X-ZCWT-Actor`（去首尾空白），没有则用服务端默认操作者；超过 128 字符或含控制字符 → 400 `invalid_actor`。
+  每个写请求按操作者构造 `Repo(root, actor=…, coord=…)`，提交作者、锁持有人、审阅发起人 / 评论人 / 结论人都记为该操作者。
+- **权限**：按 `<repo>/members.json` 的角色检查（`read / commit / lock / unlock.any / review.open / review.comment / review.decide / admin`），
+  不足 → 403 `forbidden`；没有 `members.json` 时单用户放行（与 CLI 一致）。
+- **串行**：所有写请求在进程内由一把锁串行执行，避免并发提交争用 Git 索引；读请求不经过这把锁。
+- **请求体**：`Content-Length` 必须给出且合法（否则 411 `length_required` / 400 `invalid_length`）；读不满 → 400 `incomplete_body`；
+  超过上限 → 413 `too_large`（并尽量把请求体读掉再回应）；JSON 接口的请求体上限 1 MiB，且必须是对象（否则 400 `invalid_json` / `invalid_request`）。
+- **加锁**：`reason` 非字符串 → 400 `invalid_request`；资产已被他人锁定 → 409 `lock_held`；重复解锁或未锁 → 404 `lock_not_found`。
+- **发起审阅**：`asset` 必填；`from` 缺省 `HEAD~1`，`to` 缺省 `HEAD`；字段非字符串 → 400 `invalid_request`，id 不合法 → 400 `invalid_asset`；审阅 id 形如 `r-0001`，依次递增。
+- **评论 / 结论**：`body` 必须是非空字符串；`verdict` 只能是 `approved` / `rejected`；审阅已结束 → 409 `review_conflict`；结论人不能是发起人本人 → 403 `forbidden`。
+- **提交内容**：查询参数 `type` 必填（来自 `/api/types` 或内置注册表）；`message` 缺省 `提交资产 <id>`；资产被他人锁定 → 409 `locked`；
+  内容与 HEAD 相同 → 409 `no_changes`；未知类型 → 422 `invalid_type`；内容不满足类型要求 → 422 `validation_error`；id 不合法 → 400 `invalid_asset`。
+- **提交配方**：`recipe` 必须是 JSON 对象；按配方线索选内核（`kernel_for`）后重放；内核无法确定 → 422 `kernel_error`；
+  配方不合法 → 422 `validation_error`；重放有未完成节点（如带 `refs` 依赖外部文件）→ 422 `replay_error`，不产生提交。
+- **合并**：`theirs` 必填（分支 / sha / 其他版本）；`base`、`review`（审阅 id，`manual` 策略需要）可选；资产需在当前 HEAD 已存在（仅存在于 `theirs` 的新资产不由该接口引入，否则 404 `asset_not_found`）；
+  策略与 CLI `merge` 相同（`identical / fast-forward / up-to-date / ir / text / manual / lock`）；合并成功且产生新提交时 `merged: true`、`commit` 为新提交；
+  无冲突但无需提交时 `merged: false`、`commit: null`；冲突 → 409 `merge_conflict`，响应另带 `conflicts` 列表，HEAD 不变；
+  `lock` 策略（binary 等）非锁持有人合并 → 409 `merge_error`；`manual` 策略缺审阅或审阅未通过 → 409 `merge_error`。
+
+### 2.3 响应约定
 
 - 成功：JSON（内容下载为二进制），`Cache-Control: no-store`，`X-Content-Type-Options: nosniff`。
-- 失败：`{"error": 代码, "message": 说明}`。
+- 失败：`{"error": 代码, "message": 说明}`（合并冲突另带 `conflicts`）。
 
   | 状态码 | `error` | 场景 |
   | --- | --- | --- |
   | 400 | `invalid_asset` | 资产 id 不合法 |
+  | 400 | `invalid_request` | 查询参数 / 请求体字段不合法 |
+  | 400 | `invalid_json` | 请求体不是合法 JSON |
+  | 400 | `invalid_actor` | 操作者名称过长或含控制字符 |
+  | 400 | `invalid_length` / `incomplete_body` | `Content-Length` 不合法 / 请求体读不满 |
   | 400 | `unknown_rev` | 版本无法解析为 commit |
-  | 400 | `invalid_request` | 查询参数不合法（`limit`、`status`） |
-  | 401 | `unauthorized` | 缺少或错误的 Bearer token（带 `WWW-Authenticate: Bearer`） |
+  | 401 | `unauthorized` | 读接口缺少或错误的令牌 |
+  | 401 | `write_unauthorized` | 写接口缺少或错误的写令牌（带 `WWW-Authenticate: Bearer`） |
+  | 403 | `forbidden` | RBAC 权限不足；审阅人不能是发起人本人 |
   | 404 | `asset_not_found` | 该版本下没有这个资产（或仓库还没有任何提交） |
   | 404 | `not_found` | 未知路径 |
   | 404 | `blob_not_found` | 快照清单缺失 |
-  | 405 | `method_not_allowed` | 非 GET / HEAD（带 `Allow: GET, HEAD`） |
+  | 404 | `lock_not_found` | 资产未锁定 |
+  | 404 | `review_not_found` | 审阅不存在 |
+  | 405 | `method_not_allowed` | 路径不支持该方法（带 `Allow`） |
   | 409 | `no_baseline` | diff 没有显式 `from`，且该资产只有一个提交 |
+  | 409 | `no_changes` | 提交内容与 HEAD 相同 |
+  | 409 | `locked` | 资产被他人锁定，不能提交 |
+  | 409 | `lock_held` | 资产已被他人锁定，不能加锁 |
+  | 409 | `review_conflict` | 审阅已结束，不能再评论 / 结论 |
+  | 409 | `merge_conflict` | 合并冲突（带 `conflicts`） |
+  | 409 | `merge_error` | 合并无法进行（`manual` 缺审阅 / 审阅未通过、`lock` 策略非持有人等） |
+  | 411 | `length_required` | 写请求缺少 `Content-Length` |
+  | 413 | `too_large` | 请求体超过上限 |
   | 422 | `verify_error` | 校验无法进行（缺重放内核、FreeCAD 不可用、配方不合法） |
+  | 422 | `validation_error` | 配方 / 内容不合法 |
+  | 422 | `invalid_type` | 未知的类型 id |
+  | 422 | `kernel_error` | 配方无法确定重放内核 |
+  | 422 | `replay_error` | 配方重放未完成（unresolved 节点） |
   | 500 | `corrupt_blob` | 快照块缺失 / 损坏、大小或摘要不符 |
-  | 500 | `repo_error` | 其他仓库读失败 |
+  | 500 | `io_error` | 内容下载写临时文件失败 |
+  | 500 | `repo_error` | 其他仓库读写失败 |
+  | 500 | `internal_error` | 未预期的异常 |
+  | 502 | `coord_error` | 协调服务不可达（写操作与单条查询） |
 
 - `HEAD` 与 `GET` 同状态码、同响应头，只是不写响应体。
+- 405 的 `Allow` 按路径给出，例如 `/api/assets/<id>/content` 为 `GET, HEAD, POST`，`/api/locks/<asset>` 为 `GET, HEAD, PUT, DELETE`，`/api/reviews` 为 `GET, HEAD, POST`，只读动作与 `/api/types` 为 `GET, HEAD`。
 
-### 2.2 各接口字段
+### 2.4 各接口字段
 
 **`GET /api/repo`**
 
 ```json
 {
-  "service": "zcwt-web", "version": "0.1",
+  "service": "zcwt-web", "version": "0.2",
   "repo": "repo", "branch": "develop", "head": "<commit sha 或 null>",
-  "assets": 3, "coord": null, "token_required": false
+  "assets": 3, "coord": null,
+  "token_required": false, "write_token_required": false, "separate_write_token": false,
+  "default_actor": "alice"
+}
+```
+
+**`GET /api/types`**
+
+```json
+{
+  "types": [
+    {"id": "asset", "parent": null, "mode": "snapshot", "facets": [], "merge": "manual"},
+    {"id": "text", "parent": "asset", "mode": "recipe", "facets": ["text"], "merge": "auto"},
+    {"id": "binary", "parent": "asset", "mode": "snapshot", "facets": [], "merge": "lock"}
+  ]
 }
 ```
 
@@ -120,40 +219,112 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 **`GET /api/locks`** —— `{"source": "local" | "remote", "locks": [{"asset", "owner", "reason", "created"}]}`。
 
+**`GET /api/locks/<asset>`** —— `{"source": …, "lock": {"asset", "owner", "reason", "created"}}`。
+
 **`GET /api/reviews`** —— `{"source": "local" | "remote", "reviews": [<Review.to_dict()>]}`。
+
+**`GET /api/reviews/<id>`** —— `{"source": …, "review": <Review.to_dict()>}`；字段
+`id / asset / from / to / title / author / status / created / comments / decided_by / decision_note / decided_at`，
+`comments` 每项为 `{"author", "created", "body"}`。
+
+**`PUT /api/locks/<asset>`** / **`DELETE /api/locks/<asset>`**
+
+```json
+{"lock": {"asset": "cyl-001", "owner": "alice", "reason": "写第三章", "created": "…"}, "actor": "alice"}
+```
+
+**`POST /api/reviews`**（201）、**`POST /api/reviews/<id>/comments`**、**`POST /api/reviews/<id>/decisions`**
+
+```json
+{"review": {"id": "r-0001", "asset": "cyl-001", "from": "HEAD~1", "to": "HEAD", "title": "改半径",
+  "author": "alice", "status": "open", "created": "…",
+  "comments": [{"author": "bob", "created": "…", "body": "没问题"}],
+  "decided_by": null, "decision_note": "", "decided_at": null}}
+```
+
+**`POST /api/assets/<id>/content?type=text&message=…`**（201）
+
+```json
+{"asset": "paper-002", "kind": "content", "type": "text",
+ "commit": {"sha": "…", "message": "论文初稿"}, "oid": "sha256:…", "size": 20}
+```
+
+**`POST /api/assets/<id>/recipe`**（201）
+
+```json
+{"asset": "cyl-002", "kind": "recipe", "type": null,
+ "commit": {"sha": "…", "message": "初始圆柱"}, "oid": "sha256:…", "size": 120,
+ "rebuild_hash": "sha256:…"}
+```
+
+**`POST /api/assets/<id>/merge`**（200）
+
+```json
+{"asset": "paper-001", "merged": true, "strategy": "text", "base": "<sha>",
+ "ours": "<sha>", "theirs": "<sha>", "commit": {"sha": "…", "message": "合并 feature 到 paper-001"},
+ "conflicts": []}
+```
+
+冲突时（409）：
+
+```json
+{"error": "merge_conflict", "message": "合并 X 存在冲突", "conflicts": ["…"]}
+```
 
 ## 3. 网页
 
 `/` 返回内嵌单页（纯 HTML/CSS/JS，无外部资源，支持浅色 / 深色）：
 
-- 顶栏：仓库名、分支、HEAD、协调服务状态、「刷新」；
-- 左栏：资产列表（id + kind / type / 大小）、锁表、审阅表；
-- 右栏：资产详情（oid / size / version、配方或元数据 JSON），以及「日志」「与上一版对比」「校验」「下载内容」；
+- 顶栏：仓库名、分支、HEAD、协调服务状态、当前操作者、「令牌 / 操作者」设置按钮、「刷新」；
+- 设置栏（默认收起）：读取令牌、写入令牌、操作者，保存到 `localStorage`（键 `zcwt-web-token`、`zcwt-web-write-token`、`zcwt-web-actor`）；
+  读取令牌 / 写入令牌任一为空且服务端要求时，或缺少独立写令牌时自动弹出；说明文字提示写操作优先用写入令牌；
+- 左栏：
+  - 资产列表（id + kind / type / 大小）；
+  - 「提交资产」：资产 id、方式（内容文件 / 配方 JSON）、类型下拉（来自 `/api/types`，显示 `id（mode · merge …）`）、提交说明、文件或配方 JSON、「提交」；
+  - 锁表、审阅表（审阅 id 可点击打开详情）；
+- 右栏：
+  - 资产详情：oid / size / version，配方或元数据 JSON；只读动作「日志」「与上一版对比」「校验」「下载内容」；
+  - 写操作区：「加锁 / 解锁」（原因可选）、「发起审阅」（from / to / 标题）、「合并到当前 HEAD」（theirs / 审阅 id / 合并说明）、「在左侧提交新版本」（把 id 与方式带到左侧提交面板）；
+  - 输出区显示成功信息或服务端错误；合并冲突时额外显示 `conflicts` 的 JSON；
+  - 审阅详情面板：状态、资产、范围、发起人、标题、结论、评论列表；`open` 时显示「评论内容」+「发表评论」、「结论说明」+「批准」/「驳回」；
+- 写请求带 `Authorization: Bearer <写入令牌，没有则读取令牌>` 与 `X-ZCWT-Actor: <操作者>`（操作者为空则不带，由服务端用默认操作者）；
+  读请求带 `<读取令牌，没有则写入令牌>`；
 - 所有数据都来自 `/api/*`，页面里不嵌仓库数据；节点用 `textContent` 构造，不拼 HTML。
+- 下载经 `fetch` 取回 `Blob` 再触发保存，大文件会整份进入浏览器内存（脚本直接访问 `/content` 则没有这个限制）。
+- 提交内容时文件以原始请求体上传（`POST /api/assets/<id>/content`），受 `--max-upload` 限制；提交配方为 JSON 文本。
 
-开启 token 时：页面本身照常打开，首次请求得到 401 后在顶栏显示令牌输入框；令牌存 `localStorage`
-（键 `zcwt-web-token`），之后的请求都带 `Authorization: Bearer`。下载经 `fetch` 取回 `Blob` 再触发保存，
-大文件会整份进入浏览器内存（脚本直接访问 `/content` 则没有这个限制）。
+## 4. 操作者与 RBAC
 
-## 4. 协调服务与降级
+- 操作者来源优先级：`X-ZCWT-Actor` 请求头 → `--actor` → 环境变量 `ZCWT_USER` → `local`。
+- `members.json` 位于仓库根目录，角色 `owner > maintainer > contributor > viewer`，动作映射：
+  `read`（viewer+）、`commit` / `lock` / `review.open` / `review.comment`（contributor+）、
+  `unlock.any` / `review.decide`（maintainer+）、`admin`（owner）。
+- 没有 `members.json` 时视为单用户仓库，全部放行。
+- 网页上的「操作者」只是声明身份，服务端不校验它与令牌的绑定关系；要限制不同人的权限，请把服务放在可信代理之后并按需分配令牌。
 
-- 未配置协调服务：`/api/locks`、`/api/reviews` 读本地 `.zcwt/locks.json`、`.zcwt/reviews.json`（`source: local`）。
-- 配置协调服务：读服务端 `/v1/locks`、`/v1/reviews`（`source: remote`），多台机器看到同一份。
-- 协调服务不可达：**仍返回 200**，`locks` / `reviews` 为空列表并附 `error`（如「无法连接协调服务 …」），
+## 5. 协调服务与降级
+
+- 未配置协调服务：`/api/locks`、`/api/reviews` 读本地 `.zcwt/locks.json`、`.zcwt/reviews.json`（`source: local`）；写操作同样写本地。
+- 配置协调服务：读写服务端 `/v1/locks`、`/v1/reviews`（`source: remote`），多台机器看到同一份；协调服务 token 取 `ZCWT_CAS_TOKEN`。
+- 协调服务不可达：列表接口**仍返回 200**，`locks` / `reviews` 为空列表并附 `error`（如「无法连接协调服务 …」），
   **不回退**到本地文件，避免把两份状态混在一起；网页会把 `error` 显示在对应面板。
+- 协调服务不可达时，写操作与单条查询（`GET /api/locks/<asset>`、`GET /api/reviews/<id>`）返回 502 `coord_error`。
 
-## 5. 限制
+## 6. 限制
 
-- 只读；写操作（提交、加锁、审阅决定、合并）仍走 CLI / SDK。
-- 单进程 `ThreadingHTTPServer`，无 TLS、无限流、无多用户鉴权（token 是共享口令）。
+- 写请求串行执行（一把进程内锁）；多进程 / 多实例同时写同一仓库不在支持范围。
+- 单进程 `ThreadingHTTPServer`，无 TLS、无限流；令牌是共享口令，不是每用户登录，也不与 `X-ZCWT-Actor` 绑定。
+- 上传内容整份读入内存再交给 `commit_content`（上限由 `--max-upload` 控制，缺省 64 MiB）；下载与校验是流式的。
 - 每次请求都会起 `git` 子进程读仓库；资产列表为整个版本的 `assets/`，没有分页与搜索。
-- 语义 diff 与类型提取仍会把快照整份读入内存（与 CLI 一致）；下载与校验是流式的。
-- 配方资产校验会真实重放（FreeCAD 配方需要 `freecadcmd`）。
-- 没有预览渲染（图片 / 视频 / 三维模型的内嵌预览）、没有写操作页面。
+- 语义 diff 与类型提取仍会把快照整份读入内存（与 CLI 一致）。
+- 配方资产校验与提交会真实重放（FreeCAD 配方需要 `freecadcmd`）；网页不能选择内核，按配方线索自动选。
+- 合并接口按当前 HEAD 合并 `theirs`，不创建分支，也不推送到远端；需要远端同步请继续用 CLI `push / pull`。
+- 没有预览渲染（图片 / 视频 / 三维模型的内嵌预览）。
 
-## 6. 测试与演示
+## 7. 测试与演示
 
-- `tests/test_web.py`：网页与路由、仓库概况、列表与详情、日志、diff（配方 / 内容 / 基线缺失）、
+- `tests/test_web.py`：网页与路由、仓库概况、类型注册表、列表与详情、日志、diff（配方 / 内容 / 基线缺失）、
   校验（内容篡改、内核与驱动失败）、内容下载（多块往返、HEAD、损坏、清单缺失）、
-  锁与审阅（本地、协调服务、不可达降级）、token 鉴权、只读约束、空仓库、CLI `serve`。
-- `scripts/demo_web.py`：起一个临时仓库与浏览服务，依次调用各接口并打印结果。
+  锁与审阅（本地、协调服务、不可达降级、写操作 502）、token 与写令牌鉴权、方法约束（405 + `Allow`）、
+  写接口（加锁 / 解锁 / 单条查询、RBAC、审阅流程、提交内容 / 配方、合并各策略与冲突、操作者头、上传上限）、空仓库、CLI `serve`。
+- `scripts/demo_web.py`：起一个临时仓库与仓库服务（带读令牌与写令牌），依次调用读接口与写接口（加锁、提交内容与配方、发起审阅、评论、结论、合并）并打印结果。

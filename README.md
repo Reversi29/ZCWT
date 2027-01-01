@@ -42,16 +42,23 @@ python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--coord-root DIR
 ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=bob python3 -m zcwt.cli lock acquire <asset> --reason "编辑中"
 python3 -m zcwt.cli --coord http://127.0.0.1:8787 review list
 
-# 仓库浏览服务（只读 JSON API + 单页网页）：浏览器打开 http://127.0.0.1:8788
-python3 -m zcwt.cli -C <repo> serve [--port 8788] [--token s3cret] [--coord http://127.0.0.1:8787]
+# 仓库服务（可读可写 JSON API + 单页网页）：浏览器打开 http://127.0.0.1:8788
+python3 -m zcwt.cli -C <repo> serve [--port 8788] [--token s3cret] [--write-token w3cret] [--actor alice] [--coord http://127.0.0.1:8787]
 curl http://127.0.0.1:8788/api/assets                     # 资产列表
 curl http://127.0.0.1:8788/api/assets/<id>/diff           # 与上一版语义 diff
 curl -O -J http://127.0.0.1:8788/api/assets/<id>/content  # 流式下载快照
+# 写操作带写令牌（没有写令牌时沿用读令牌）与操作者头 X-ZCWT-Actor；网页右上角「令牌 / 操作者」可配读取令牌、写入令牌、操作者
+curl -X PUT -H "Authorization: Bearer w3cret" -H "X-ZCWT-Actor: alice" \
+     -d '{"reason":"编辑中"}' http://127.0.0.1:8788/api/locks/<id>        # 加锁
+curl -X POST -H "Authorization: Bearer w3cret" -H "X-ZCWT-Actor: alice" \
+     --data-binary @paper.md "http://127.0.0.1:8788/api/assets/paper-001/content?type=text&message=论文修订"  # 提交内容
+curl -X POST -H "Authorization: Bearer w3cret" -H "X-ZCWT-Actor: bob" \
+     -d '{"asset":"paper-001","title":"修订审阅"}' http://127.0.0.1:8788/api/reviews   # 发起审阅
 ```
 
 提交作者取当前用户 `ZCWT_USER`（默认 `local`），邮箱为 `<actor>@zcwt.local`；提交只带 `assets/` 下的改动。
 
-平台能力（含协调服务跨机共享）说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步与 HTTP 端点说明见 `docs/sync.md`，插件说明见 `docs/plugins.md`，仓库浏览服务说明见 `docs/web.md`。
+平台能力（含协调服务跨机共享）说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步与 HTTP 端点说明见 `docs/sync.md`，插件说明见 `docs/plugins.md`，仓库服务（浏览与写操作）说明见 `docs/web.md`。
 
 `pip install -e .` 后可直接用 `zcwt` 命令（等价于 `python3 -m zcwt.cli`）。第三方内核、驱动、facet、类型以 entry points 插件包发布，安装即生效；`ZCWT_PLUGINS=0` 可临时禁用插件加载。
 

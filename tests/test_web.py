@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""仓库浏览服务测试：只读 JSON API、单页网页、内容流式下载与校验、
-锁 / 审阅（本地与协调服务、不可达降级）、token 鉴权、只读约束、空仓库与 CLI serve。"""
+"""仓库服务测试：JSON API（读 + 写）、单页网页、内容流式下载与校验、
+锁 / 审阅（本地与协调服务、不可达降级）、token 与写令牌鉴权、RBAC、方法约束、空仓库与 CLI serve。"""
 
 import hashlib
 import http.client
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from zcwt.core.cas_http import CasHttpServer
 from zcwt.core.kernels import KernelRegistryError
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.web import RepoWebServer
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel
+from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, cylinder_ir
 from zcwt.sdk.driver import DriverError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,50 @@ def _call(server, path: str, method: str = "GET", headers: dict | None = None):
     """发一个期望 JSON 的请求，返回 (状态码, 解析后的 JSON 或 None, 响应头)。"""
     status, body, resp_headers = _raw(server, method, path, headers=headers)
     return status, (json.loads(body.decode("utf-8")) if body else None), resp_headers
+
+
+def _exchange(server, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+    """带请求体的请求，返回 (状态码, 解析后的 JSON 或 None, 响应头)。"""
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, (json.loads(raw.decode("utf-8")) if raw else None), dict(resp.getheaders())
+    finally:
+        conn.close()
+
+
+def _send_json(server, method: str, path: str, payload: dict | None = None, headers: dict | None = None):
+    hdrs = dict(headers or {})
+    body = None
+    if payload is not None:
+        hdrs["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+    return _exchange(server, method, path, body=body, headers=hdrs)
+
+
+def _post_bytes(server, path: str, data: bytes, headers: dict | None = None):
+    return _exchange(server, "POST", path, body=data, headers=headers)
+
+
+def _git(root, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def _write_members(repo) -> None:
+    """建立成员策略：alice owner、bob maintainer、carol contributor、dave viewer。"""
+    (repo.root / "members.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "members": {"alice": "owner", "bob": "maintainer", "carol": "contributor", "dave": "viewer"},
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 @pytest.fixture()
@@ -79,7 +124,8 @@ def test_page_served(web):
     assert headers["Content-Type"].startswith("text/html")
     assert headers["X-Content-Type-Options"] == "nosniff"
     html = body.decode("utf-8")
-    assert "ZCWT 仓库浏览" in html and "/api/assets" in html and "/api/locks" in html
+    assert "ZCWT 仓库" in html and "/api/assets" in html and "/api/locks" in html and "/api/reviews" in html
+    assert "set-write-token" in html and "X-ZCWT-Actor" in html
 
     status, body, headers = _raw(web, "HEAD", "/")
     assert status == 200 and body == b""
@@ -100,13 +146,16 @@ def test_repo_info(web, repo):
     status, info, headers = _call(web, "/api/repo")
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert info["service"] == "zcwt-web" and info["version"] == "0.1"
+    assert info["service"] == "zcwt-web" and info["version"] == "0.2"
     assert info["repo"] == "repo"
     assert info["head"] == repo.head()
     assert info["branch"] == repo.branch()
     assert info["assets"] == 3
     assert info["coord"] is None
     assert info["token_required"] is False
+    assert info["write_token_required"] is False
+    assert info["separate_write_token"] is False
+    assert info["default_actor"] == web.actor
 
 
 def test_repo_read_helpers(repo, workdir):
@@ -425,7 +474,7 @@ def test_token_auth(repo):
 
         # 网页本身是不含数据的静态壳子，不设防；数据接口全部要 token
         status, body, _ = _raw(srv, "GET", "/")
-        assert status == 200 and "ZCWT 仓库浏览".encode("utf-8") in body
+        assert status == 200 and "ZCWT 仓库".encode("utf-8") in body
         for path in (
             "/api/assets",
             "/api/assets/cyl-001",
@@ -443,28 +492,37 @@ def test_token_auth(repo):
 
 
 @pytest.mark.parametrize(
-    "method, path",
+    "method, path, allow",
     [
-        ("POST", "/api/assets"),
-        ("PUT", "/api/assets/cyl-001"),
-        ("DELETE", "/api/assets/cyl-001/content"),
-        ("PATCH", "/api/assets/cyl-001/verify"),
-        ("POST", "/api/repo"),
-        ("DELETE", "/api/locks"),
-        ("POST", "/api/reviews"),
-        ("POST", "/"),
+        ("POST", "/api/assets", "GET, HEAD"),
+        ("PUT", "/api/assets/cyl-001", "GET, HEAD"),
+        ("DELETE", "/api/assets/cyl-001/log", "GET, HEAD"),
+        ("PATCH", "/api/assets/cyl-001/verify", "GET, HEAD"),
+        ("POST", "/api/repo", "GET, HEAD"),
+        ("POST", "/api/types", "GET, HEAD"),
+        ("DELETE", "/api/locks", "GET, HEAD"),
+        ("POST", "/api/locks/cyl-001", "GET, HEAD, PUT, DELETE"),
+        ("DELETE", "/api/reviews", "GET, HEAD, POST"),
+        ("PUT", "/api/reviews/r-0001", "GET, HEAD"),
+        ("GET", "/api/reviews/r-0001/comments", "POST"),
+        ("GET", "/api/reviews/r-0001/decisions", "POST"),
+        ("PUT", "/api/assets/cyl-001/content", "GET, HEAD, POST"),
+        ("GET", "/api/assets/cyl-001/recipe", "POST"),
+        ("DELETE", "/api/assets/cyl-001/merge", "POST"),
+        ("POST", "/", "GET, HEAD"),
     ],
 )
-def test_read_only(web, method, path):
+def test_method_not_allowed(web, method, path, allow):
     status, body, headers = _raw(web, method, path)
     assert status == 405
-    assert headers.get("Allow") == "GET, HEAD"
+    assert headers.get("Allow") == allow
     assert json.loads(body)["error"] == "method_not_allowed"
 
 
 def test_head_requests(web):
     paths = (
         "/api/repo",
+        "/api/types",
         "/api/assets",
         "/api/assets/cyl-001",
         "/api/assets/cyl-001/log",
@@ -521,7 +579,7 @@ def test_rejects_non_repo_dir(workdir):
 
 def _spawn_serve(*args: str) -> tuple[subprocess.Popen, str]:
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
-    for key in ("ZCWT_USER", "ZCWT_COORD_REMOTE", "ZCWT_CAS_REMOTE", "ZCWT_CAS_TOKEN"):
+    for key in ("ZCWT_USER", "ZCWT_COORD_REMOTE", "ZCWT_CAS_REMOTE", "ZCWT_CAS_TOKEN", "ZCWT_WEB_WRITE_TOKEN"):
         env.pop(key, None)
     proc = subprocess.Popen(
         [sys.executable, "-m", "zcwt.cli", *args],
@@ -570,7 +628,7 @@ def test_cli_serve(repo):
         status, data = _get_json(url + "/api/assets/cyl-001/diff")
         assert status == 200 and data["diff"]["summary"]["total"] >= 1
         with urllib.request.urlopen(url + "/", timeout=2) as resp:
-            assert "ZCWT 仓库浏览" in resp.read().decode("utf-8")
+            assert "ZCWT 仓库" in resp.read().decode("utf-8")
     finally:
         _stop(proc)
 
@@ -584,3 +642,519 @@ def test_cli_serve_token(repo):
         assert status == 200 and info["token_required"] is True
     finally:
         _stop(proc)
+
+
+def test_cli_serve_write(repo):
+    proc, url = _spawn_serve(
+        "-C", str(repo.root), "serve", "--port", "0", "--token", "read", "--write-token", "write", "--actor", "alice"
+    )
+    try:
+        status, _ = _get_json(url + "/api/repo")
+        assert status == 401
+        status, info = _get_json(url + "/api/repo", headers={"Authorization": "Bearer read"})
+        assert status == 200 and info["separate_write_token"] is True and info["default_actor"] == "alice"
+
+        # 读令牌不能写
+        req = urllib.request.Request(
+            url + "/api/locks/paper-001",
+            data=b"{}",
+            method="PUT",
+            headers={"Authorization": "Bearer read", "Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            urllib.request.urlopen(req, timeout=2)
+        assert ei.value.code == 401 and json.loads(ei.value.read())["error"] == "write_unauthorized"
+
+        # 写令牌可写，缺省操作者取 --actor
+        req = urllib.request.Request(
+            url + "/api/locks/paper-001",
+            data=json.dumps({"reason": "cli"}).encode("utf-8"),
+            method="PUT",
+            headers={"Authorization": "Bearer write", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            data = json.loads(resp.read())
+            assert resp.status == 200
+        assert data["lock"]["owner"] == "alice" and data["lock"]["reason"] == "cli"
+    finally:
+        _stop(proc)
+
+
+# ---- 写操作：类型与锁 ----
+
+
+def test_types(web):
+    status, data, _ = _call(web, "/api/types")
+    assert status == 200
+    types = {t["id"]: t for t in data["types"]}
+    assert types["text"]["merge"] == "auto" and types["text"]["facets"] == ["text"]
+    assert types["binary"]["merge"] == "lock" and types["binary"]["mode"] == "snapshot"
+    assert types["image"]["merge"] == "manual" and types["image"]["parent"] == "binary"
+    assert types["paper"]["parent"] == "structured-doc"
+    assert all({"id", "parent", "mode", "facets", "merge"} <= set(t) for t in data["types"])
+
+
+def test_lock_and_unlock(web):
+    status, data, _ = _send_json(web, "PUT", "/api/locks/paper-001", {"reason": "写第二章"})
+    assert status == 200
+    lock = data["lock"]
+    assert (lock["asset"], lock["owner"], lock["reason"]) == ("paper-001", web.actor, "写第二章")
+    assert lock["created"] and data["actor"] == web.actor
+
+    status, data, _ = _call(web, "/api/locks/paper-001")
+    assert status == 200 and data["source"] == "local" and data["lock"]["owner"] == web.actor
+    status, data, _ = _call(web, "/api/locks")
+    assert [item["asset"] for item in data["locks"]] == ["paper-001"]
+
+    # 他人加锁 → 409
+    status, err, _ = _send_json(web, "PUT", "/api/locks/paper-001", {}, headers={"X-ZCWT-Actor": "bob"})
+    assert status == 409 and err["error"] == "lock_held" and web.actor in err["message"]
+
+    # 请求体可空
+    status, data, _ = _send_json(web, "PUT", "/api/locks/cyl-001", None)
+    assert status == 200 and data["lock"]["owner"] == web.actor and data["lock"]["reason"] == ""
+
+    status, err, _ = _send_json(web, "PUT", "/api/locks/paper-001", {"reason": 1})
+    assert status == 400 and err["error"] == "invalid_request"
+
+    status, data, _ = _call(web, "/api/locks/paper-001", method="DELETE")
+    assert status == 200 and data["lock"]["owner"] == web.actor and data["actor"] == web.actor
+    status, err, _ = _call(web, "/api/locks/paper-001", method="DELETE")
+    assert status == 404 and err["error"] == "lock_not_found"
+    status, err, _ = _call(web, "/api/locks/paper-001")
+    assert status == 404 and err["error"] == "lock_not_found"
+    status, err, _ = _call(web, "/api/locks/not-an-asset%21")
+    assert status == 400 and err["error"] == "invalid_asset"
+    status, err, _ = _call(web, "/api/locks/a/b")
+    assert status == 404 and err["error"] == "not_found"
+
+
+def test_write_rbac(repo):
+    _write_members(repo)
+    srv = RepoWebServer(repo.root, port=0, actor="alice").start()
+    try:
+        dave = {"X-ZCWT-Actor": "dave"}
+        carol = {"X-ZCWT-Actor": "carol"}
+        bob = {"X-ZCWT-Actor": "bob"}
+
+        # viewer：不能加锁、提交、发起审阅
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {}, headers=dave)
+        assert status == 403 and err["error"] == "forbidden" and "dave" in err["message"]
+        status, err, _ = _post_bytes(srv, "/api/assets/paper-001/content?type=text", b"x", headers=dave)
+        assert status == 403 and err["error"] == "forbidden"
+        status, err, _ = _send_json(srv, "POST", "/api/reviews", {"asset": "paper-001"}, headers=dave)
+        assert status == 403 and err["error"] == "forbidden"
+
+        # contributor：可加锁、提交、发起审阅与评论，不能给结论
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {"reason": "修订"}, headers=carol)
+        assert status == 200 and data["lock"]["owner"] == "carol"
+        status, data, _ = _post_bytes(srv, "/api/assets/paper-001/content?type=text", b"# v2\n", headers=carol)
+        assert status == 201 and data["commit"]["message"] == "提交资产 paper-001"
+        status, data, _ = _send_json(
+            srv, "POST", "/api/reviews", {"asset": "paper-001", "title": "修订"}, headers=carol
+        )
+        assert status == 201 and data["review"]["author"] == "carol"
+        rid = data["review"]["id"]
+        status, data, _ = _send_json(srv, "POST", f"/api/reviews/{rid}/comments", {"body": "请复核"}, headers=carol)
+        assert status == 200 and len(data["review"]["comments"]) == 1
+        status, err, _ = _send_json(srv, "POST", f"/api/reviews/{rid}/decisions", {"verdict": "approved"}, headers=carol)
+        assert status == 403 and err["error"] == "forbidden"
+
+        # maintainer 可以给结论
+        status, data, _ = _send_json(
+            srv, "POST", f"/api/reviews/{rid}/decisions", {"verdict": "approved", "note": "OK"}, headers=bob
+        )
+        assert status == 200 and data["review"]["status"] == "approved" and data["review"]["decided_by"] == "bob"
+
+        # 发起人不能给自己结论（owner 也不行）
+        status, data, _ = _send_json(srv, "POST", "/api/reviews", {"asset": "paper-001"}, headers={"X-ZCWT-Actor": "alice"})
+        rid2 = data["review"]["id"]
+        status, err, _ = _send_json(
+            srv, "POST", f"/api/reviews/{rid2}/decisions", {"verdict": "rejected"}, headers={"X-ZCWT-Actor": "alice"}
+        )
+        assert status == 403 and err["error"] == "forbidden" and "发起人" in err["message"]
+
+        # 解锁：持有人本人，或具备 unlock.any 的成员
+        status, err, _ = _call(srv, "/api/locks/paper-001", method="DELETE", headers=dave)
+        assert status == 403 and err["error"] == "forbidden"
+        status, data, _ = _call(srv, "/api/locks/paper-001", method="DELETE", headers=bob)
+        assert status == 200 and data["lock"]["owner"] == "carol"
+
+        # 默认操作者（alice）提交：作者名为 alice
+        status, data, _ = _post_bytes(srv, "/api/assets/paper-002/content?type=text", b"y")
+        assert status == 201
+        assert _git(repo.root, "log", "-1", "--format=%an", data["commit"]["sha"]) == "alice"
+    finally:
+        srv.stop()
+
+
+# ---- 写操作：审阅 ----
+
+
+def test_review_flow(web):
+    status, err, _ = _send_json(web, "POST", "/api/reviews", {})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/reviews", {"asset": "bad id!"})
+    assert status == 400 and err["error"] == "invalid_asset"
+    status, err, _ = _send_json(web, "POST", "/api/reviews", {"asset": 5})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/reviews", {"asset": "paper-001", "title": 1})
+    assert status == 400 and err["error"] == "invalid_request"
+
+    status, data, _ = _send_json(web, "POST", "/api/reviews", {"asset": "paper-001", "title": "初稿"})
+    assert status == 201
+    review = data["review"]
+    assert (review["id"], review["asset"], review["from"], review["to"], review["title"], review["status"]) == (
+        "r-0001",
+        "paper-001",
+        "HEAD~1",
+        "HEAD",
+        "初稿",
+        "open",
+    )
+    assert review["author"] == web.actor and review["comments"] == []
+
+    status, data, _ = _call(web, "/api/reviews/r-0001")
+    assert status == 200 and data["source"] == "local" and data["review"]["id"] == "r-0001"
+    status, err, _ = _call(web, "/api/reviews/r-9999")
+    assert status == 404 and err["error"] == "review_not_found"
+    status, err, _ = _call(web, "/api/reviews/bad%20id")
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _call(web, "/api/reviews/r-0001/bogus")
+    assert status == 404 and err["error"] == "not_found"
+
+    status, data, _ = _send_json(web, "POST", "/api/reviews/r-0001/comments", {"body": "看过了"})
+    assert status == 200
+    assert [(c["author"], c["body"]) for c in data["review"]["comments"]] == [(web.actor, "看过了")]
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-0001/comments", {"body": "  "})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-0001/comments", {"body": 1})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-9999/comments", {"body": "x"})
+    assert status == 404 and err["error"] == "review_not_found"
+
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-0001/decisions", {"verdict": "maybe"})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-0001/decisions", {"verdict": "approved", "note": 1})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-9999/decisions", {"verdict": "approved"})
+    assert status == 404 and err["error"] == "review_not_found"
+    status, data, _ = _send_json(web, "POST", "/api/reviews/r-0001/decisions", {"verdict": "approved", "note": "可以"})
+    assert status == 200
+    assert (data["review"]["status"], data["review"]["decided_by"], data["review"]["decision_note"]) == (
+        "approved",
+        web.actor,
+        "可以",
+    )
+
+    # 已结束：不能评论、不能再给结论
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-0001/comments", {"body": "再评"})
+    assert status == 409 and err["error"] == "review_conflict"
+    status, err, _ = _send_json(web, "POST", "/api/reviews/r-0001/decisions", {"verdict": "rejected"})
+    assert status == 409 and err["error"] == "review_conflict"
+    status, data, _ = _call(web, "/api/reviews?status=approved")
+    assert [item["id"] for item in data["reviews"]] == ["r-0001"]
+
+
+# ---- 写操作：提交内容与配方 ----
+
+
+def test_commit_content(web, repo):
+    new = "# 新论文\n\n内容。\n".encode("utf-8")
+    message = urllib.parse.quote("新增论文")
+    status, data, _ = _post_bytes(web, f"/api/assets/paper-002/content?type=text&message={message}", new)
+    assert status == 201
+    assert data["asset"] == "paper-002" and data["kind"] == "content" and data["type"] == "text"
+    assert data["size"] == len(new) and data["oid"] == "sha256:" + hashlib.sha256(new).hexdigest()
+    assert data["commit"]["message"] == "新增论文" and data["commit"]["sha"] == repo.head()
+    assert "paper-002" in repo.assets()
+
+    status, detail, _ = _call(web, "/api/assets/paper-002")
+    assert status == 200 and detail["type"] == "text" and detail["pointer"]["size"] == len(new)
+    assert detail["meta"]["facets"] == ["text"]
+    status, verified, _ = _call(web, "/api/assets/paper-002/verify")
+    assert status == 200 and verified["ok"] is True
+    status, log, _ = _call(web, "/api/assets/paper-002/log")
+    assert [c["message"] for c in log["commits"]] == ["新增论文"]
+    status, body, _ = _raw(web, "GET", "/api/assets/paper-002/content")
+    assert status == 200 and body == new
+
+    # 更新已有资产：新版本入历史，diff 有变化
+    status, data, _ = _post_bytes(web, "/api/assets/paper-001/content?type=text", b"# title\n\nbody\n")
+    assert status == 201 and data["commit"]["message"] == "提交资产 paper-001"
+    status, diff, _ = _call(web, "/api/assets/paper-001/diff")
+    assert status == 200 and diff["diff"]["summary"]["total"] >= 1
+
+    # 没有变化 → 409
+    status, err, _ = _post_bytes(web, "/api/assets/paper-001/content?type=text", b"# title\n\nbody\n")
+    assert status == 409 and err["error"] == "no_changes"
+
+    # 参数与错误
+    status, err, _ = _post_bytes(web, "/api/assets/paper-003/content", b"x")
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _post_bytes(web, "/api/assets/paper-003/content?type=nope", b"x")
+    assert status == 422 and err["error"] == "invalid_type" and "未知类型" in err["message"]
+    status, err, _ = _post_bytes(web, "/api/assets/bad%20id/content?type=text", b"x")
+    assert status == 400 and err["error"] == "invalid_asset"
+
+    # 被他人锁定 → 409，且不产生提交
+    repo.locks_store.acquire("data-001", "someone-else", "占位")
+    head_before = repo.head()
+    status, err, _ = _post_bytes(web, "/api/assets/data-001/content?type=binary", b"\x00\x01")
+    assert status == 409 and err["error"] == "locked" and "someone-else" in err["message"]
+    assert repo.head() == head_before
+
+
+def test_upload_limit(repo):
+    with pytest.raises(ValueError):
+        RepoWebServer(repo.root, port=0, max_upload_bytes=0)
+    srv = RepoWebServer(repo.root, port=0, max_upload_bytes=1024).start()
+    try:
+        status, data, _ = _post_bytes(srv, "/api/assets/big-001/content?type=binary", b"x" * 1024)
+        assert status == 201 and data["size"] == 1024
+        status, err, _ = _post_bytes(srv, "/api/assets/big-002/content?type=binary", b"x" * 1025)
+        assert status == 413 and err["error"] == "too_large"
+        assert "big-002" not in repo.assets()
+    finally:
+        srv.stop()
+
+
+def test_commit_recipe(web, repo, monkeypatch):
+    recipe = cylinder_ir(radius=15, height=30, asset_id="cyl-002")
+    status, data, _ = _send_json(web, "POST", "/api/assets/cyl-002/recipe", {"recipe": recipe, "message": "新增圆柱"})
+    assert status == 201
+    assert data["kind"] == "recipe" and data["type"] is None
+    assert data["commit"]["message"] == "新增圆柱" and data["commit"]["sha"] == repo.head()
+    assert data["rebuild_hash"].startswith("sha256:") and data["oid"] == data["rebuild_hash"]
+    status, detail, _ = _call(web, "/api/assets/cyl-002")
+    assert detail["kind"] == "recipe" and detail["recipe"]["nodes"][0]["params"]["radius"] == 15
+    status, verified, _ = _call(web, "/api/assets/cyl-002/verify")
+    assert verified["ok"] is True
+
+    # 请求体校验
+    status, err, _ = _send_json(web, "POST", "/api/assets/cyl-002/recipe", {"recipe": [1]})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/assets/cyl-002/recipe", {"recipe": recipe, "message": 1})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _exchange(
+        web, "POST", "/api/assets/cyl-002/recipe", body=b"{not json", headers={"Content-Type": "application/json"}
+    )
+    assert status == 400 and err["error"] == "invalid_json"
+    status, err, _ = _send_json(web, "POST", "/api/assets/cyl-002/recipe", {"recipe": {"nodes": []}})
+    assert status == 422 and err["error"] == "validation_error"
+
+    # 重放未完成（带 refs 的节点演示内核不重绑定）→ 422，不产生提交
+    unresolved = cylinder_ir(radius=10, height=20, asset_id="cyl-003")
+    unresolved["nodes"][1]["refs"] = {"hint": "n1"}
+    status, err, _ = _send_json(web, "POST", "/api/assets/cyl-003/recipe", {"recipe": unresolved})
+    assert status == 422 and err["error"] == "replay_error" and "cyl-003" not in repo.assets()
+
+    # 内核无法确定 → 422
+    def boom(*args, **kwargs):
+        raise KernelRegistryError("找不到可用内核")
+
+    monkeypatch.setattr("zcwt.core.web.kernel_for", boom)
+    status, err, _ = _send_json(
+        web, "POST", "/api/assets/cyl-004/recipe", {"recipe": cylinder_ir(10, 20, asset_id="cyl-004")}
+    )
+    assert status == 422 and err["error"] == "kernel_error" and "cyl-004" not in repo.assets()
+
+
+# ---- 写操作：合并 ----
+
+
+def test_merge_via_api(web, repo):
+    # 相同版本：无需合并
+    status, data, _ = _send_json(web, "POST", "/api/assets/paper-001/merge", {"theirs": "HEAD"})
+    assert status == 200
+    assert (data["merged"], data["strategy"], data["commit"]) == (False, "identical", None)
+    assert data["ours"] == "HEAD" and data["theirs"] == "HEAD"
+
+    # 快进：ours 等于基线，直接采纳 theirs
+    _git(repo.root, "checkout", "-q", "-b", "side")
+    Repo(repo.root, actor="alice").commit_content("paper-001", b"# v2\n\nside\n", "text", "side: v2")
+    _git(repo.root, "checkout", "-q", "-")
+    status, data, _ = _send_json(web, "POST", "/api/assets/paper-001/merge", {"theirs": "side", "message": "合并 side"})
+    assert status == 200
+    assert (data["merged"], data["strategy"]) == (True, "fast-forward")
+    assert data["commit"]["message"] == "合并 side" and data["commit"]["sha"] == repo.head()
+    assert repo.read_snapshot("paper-001") == b"# v2\n\nside\n"
+
+    # 冲突：两边改同一行 → 409 + conflicts，不产生提交
+    _git(repo.root, "checkout", "-q", "-b", "conflict")
+    Repo(repo.root, actor="alice").commit_content("paper-001", b"# v2\n\ntheirs\n", "text", "conflict: theirs")
+    _git(repo.root, "checkout", "-q", "-")
+    Repo(repo.root, actor="alice").commit_content("paper-001", b"# v2\n\nours\n", "text", "ours")
+    head_main = repo.head()
+    status, err, _ = _send_json(web, "POST", "/api/assets/paper-001/merge", {"theirs": "conflict"})
+    assert status == 409 and err["error"] == "merge_conflict"
+    assert isinstance(err["conflicts"], list) and err["conflicts"]
+    assert repo.head() == head_main
+
+    # 参数与错误
+    status, err, _ = _send_json(web, "POST", "/api/assets/paper-001/merge", {})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/assets/paper-001/merge", {"theirs": "no-such-rev"})
+    assert status == 400 and err["error"] == "unknown_rev"
+    status, err, _ = _send_json(web, "POST", "/api/assets/paper-001/merge", {"theirs": "HEAD", "base": 1})
+    assert status == 400 and err["error"] == "invalid_request"
+    status, err, _ = _send_json(web, "POST", "/api/assets/ghost-001/merge", {"theirs": "HEAD"})
+    assert status == 404 and err["error"] == "asset_not_found"
+
+    # lock 策略（binary）：须由锁持有人合并
+    _git(repo.root, "checkout", "-q", "-b", "bin")
+    Repo(repo.root, actor="alice").commit_content("data-001", b"theirs-bytes", "binary", "bin: 新数据")
+    _git(repo.root, "checkout", "-q", "-")
+    Repo(repo.root, actor="alice").commit_content("data-001", DATA + b"!", "binary", "ours: 改数据")
+    status, err, _ = _send_json(web, "POST", "/api/assets/data-001/merge", {"theirs": "bin"})
+    assert status == 409 and err["error"] == "merge_error" and "锁持有人" in err["message"]
+    status, data, _ = _send_json(web, "PUT", "/api/locks/data-001", {})
+    assert status == 200 and data["lock"]["owner"] == web.actor
+    status, data, _ = _send_json(web, "POST", "/api/assets/data-001/merge", {"theirs": "bin"})
+    assert status == 200 and (data["merged"], data["strategy"]) == (True, "lock")
+    assert repo.read_snapshot("data-001") == b"theirs-bytes"
+    status, data, _ = _call(web, "/api/locks/data-001", method="DELETE")
+    assert status == 200
+
+
+# ---- 写操作：操作者、协调服务 ----
+
+
+def test_actor_header(repo):
+    srv = RepoWebServer(repo.root, port=0, actor="alice").start()
+    try:
+        status, info, _ = _call(srv, "/api/repo")
+        assert info["default_actor"] == "alice"
+
+        # 缺省操作者
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {"reason": "a"})
+        assert status == 200 and data["lock"]["owner"] == "alice" and data["actor"] == "alice"
+
+        # 请求头覆盖操作者：提交作者名随之变化
+        status, data, _ = _post_bytes(
+            srv, "/api/assets/paper-002/content?type=text", b"x", headers={"X-ZCWT-Actor": "bob"}
+        )
+        assert status == 201
+        assert _git(repo.root, "log", "-1", "--format=%an", data["commit"]["sha"]) == "bob"
+
+        # 加锁归属请求头操作者（首尾空白忽略）
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {}, headers={"X-ZCWT-Actor": " bob "})
+        assert status == 200 and data["lock"]["owner"] == "bob"
+
+        # 不合法操作者
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/cyl-002", {}, headers={"X-ZCWT-Actor": "x" * 129})
+        assert status == 400 and err["error"] == "invalid_actor"
+    finally:
+        srv.stop()
+
+
+def test_coord_writes(workdir, repo):
+    coord = CasHttpServer(workdir / "remote", port=0).start()
+    server = None
+    try:
+        server = RepoWebServer(repo.root, port=0, coord=coord.url, actor="bob").start()
+
+        status, data, _ = _send_json(server, "PUT", "/api/locks/paper-001", {"reason": "跨机"})
+        assert status == 200 and data["lock"]["owner"] == "bob"
+        status, data, _ = _call(server, "/api/locks")
+        assert data["source"] == "remote" and [(l["asset"], l["owner"]) for l in data["locks"]] == [
+            ("paper-001", "bob")
+        ]
+        status, data, _ = _call(server, "/api/locks/paper-001")
+        assert status == 200 and data["source"] == "remote" and data["lock"]["owner"] == "bob"
+
+        status, data, _ = _send_json(server, "POST", "/api/reviews", {"asset": "paper-001", "title": "跨机审阅"})
+        assert status == 201 and data["review"]["author"] == "bob"
+        rid = data["review"]["id"]
+        status, data, _ = _send_json(server, "POST", f"/api/reviews/{rid}/comments", {"body": "看看"})
+        assert status == 200 and data["review"]["comments"][0]["author"] == "bob"
+        status, data, _ = _send_json(server, "POST", f"/api/reviews/{rid}/decisions", {"verdict": "approved"})
+        assert status == 200 and data["review"]["status"] == "approved"
+        status, data, _ = _call(server, f"/api/reviews/{rid}")
+        assert status == 200 and data["source"] == "remote" and data["review"]["status"] == "approved"
+
+        # 协调服务停掉：写操作与单条查询 502；列表仍降级 200
+        coord.stop()
+        status, err, _ = _send_json(server, "PUT", "/api/locks/cyl-001", {})
+        assert status == 502 and err["error"] == "coord_error" and "无法连接协调服务" in err["message"]
+        status, err, _ = _call(server, "/api/locks/paper-001")
+        assert status == 502 and err["error"] == "coord_error"
+        status, err, _ = _call(server, f"/api/reviews/{rid}")
+        assert status == 502 and err["error"] == "coord_error"
+        status, data, _ = _call(server, "/api/locks")
+        assert status == 200 and data["error"]
+    finally:
+        if server is not None:
+            server.stop()
+        coord.stop()
+
+
+# ---- 写令牌鉴权 ----
+
+
+def test_write_token_auth(repo):
+    # 读令牌 + 独立写令牌
+    srv = RepoWebServer(repo.root, port=0, token="read", write_token="write").start()
+    try:
+        status, err, _ = _call(srv, "/api/repo")
+        assert status == 401 and err["error"] == "unauthorized"
+
+        read_h = {"Authorization": "Bearer read"}
+        write_h = {"Authorization": "Bearer write"}
+        status, info, _ = _call(srv, "/api/repo", headers=read_h)
+        assert status == 200
+        assert (info["token_required"], info["write_token_required"], info["separate_write_token"]) == (
+            True,
+            True,
+            True,
+        )
+        # 写令牌也能读
+        status, _, _ = _call(srv, "/api/repo", headers=write_h)
+        assert status == 200
+
+        # 读令牌不能写
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {}, headers=read_h)
+        assert status == 401 and err["error"] == "write_unauthorized"
+        status, err, hdrs = _send_json(srv, "POST", "/api/assets/paper-001/content?type=text", None, headers=read_h)
+        assert status == 401 and err["error"] == "write_unauthorized"
+        assert hdrs.get("WWW-Authenticate") == "Bearer"
+
+        # 写令牌可写
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {"reason": "r"}, headers=write_h)
+        assert status == 200 and data["lock"]["owner"] == srv.actor
+        status, data, _ = _post_bytes(srv, "/api/assets/paper-001/content?type=text", b"x", headers=write_h)
+        assert status == 201
+
+        # 没带令牌
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {})
+        assert status == 401 and err["error"] == "unauthorized"
+    finally:
+        srv.stop()
+
+    # 只设读令牌：写操作沿用读令牌
+    srv = RepoWebServer(repo.root, port=0, token="s3cret").start()
+    try:
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {})
+        assert status == 401 and err["error"] == "unauthorized"
+        status, data, _ = _send_json(
+            srv, "PUT", "/api/locks/cyl-001", {}, headers={"Authorization": "Bearer s3cret"}
+        )
+        assert status == 200
+        status, info, _ = _call(srv, "/api/repo", headers={"Authorization": "Bearer s3cret"})
+        assert info["write_token_required"] is True and info["separate_write_token"] is False
+    finally:
+        srv.stop()
+
+    # 只设写令牌：读写都要它
+    srv = RepoWebServer(repo.root, port=0, write_token="wonly").start()
+    try:
+        status, _, _ = _raw(srv, "GET", "/api/repo")
+        assert status == 401
+        status, info, _ = _call(srv, "/api/repo", headers={"Authorization": "Bearer wonly"})
+        assert status == 200 and info["token_required"] is False and info["write_token_required"] is True
+        status, _, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {})
+        assert status == 401
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {}, headers={"Authorization": "Bearer wonly"})
+        assert status == 200
+    finally:
+        srv.stop()

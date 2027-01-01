@@ -23,7 +23,12 @@ from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewError
 from zcwt.core.sync import FetchResult, PullResult, PushResult, SyncError, fetch, gc, pull, push
-from zcwt.core.web import DEFAULT_PORT as WEB_DEFAULT_PORT, RepoWebServer
+from zcwt.core.web import (
+    DEFAULT_PORT as WEB_DEFAULT_PORT,
+    MAX_UPLOAD_BYTES as WEB_MAX_UPLOAD_BYTES,
+    WRITE_TOKEN_ENV as WEB_WRITE_TOKEN_ENV,
+    RepoWebServer,
+)
 from zcwt.core.replay import replay
 from zcwt.drivers import default_drivers
 from zcwt.ir.validate import ValidationError, validate_document
@@ -205,19 +210,30 @@ def _cmd_cas_serve(args: argparse.Namespace) -> int:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("ZCWT_CAS_TOKEN") or None
+    write_token = args.write_token or os.environ.get(WEB_WRITE_TOKEN_ENV) or None
     server = RepoWebServer(
         args.repo,
         host=args.host,
         port=args.port,
         token=token,
+        write_token=write_token,
+        actor=args.actor,
         coord=args.coord,
+        max_upload_bytes=args.max_upload,
         verbose=args.verbose,
     )
     server.start()
     auth = "开启" if token else "关闭"
+    if write_token:
+        wauth = "独立写令牌" if write_token != token else "与读令牌相同"
+    elif token:
+        wauth = "沿用读令牌"
+    else:
+        wauth = "关闭（写操作无需令牌）"
     coord = server.repo.coord_remote.url if server.repo.coord_remote is not None else "本地"
     print(
-        f"仓库浏览服务已启动：{server.url}（仓库 {server.repo.root}，协调 {coord}，鉴权{auth}）",
+        f"仓库服务已启动：{server.url}（仓库 {server.repo.root}，协调 {coord}，"
+        f"读鉴权{auth}，写鉴权{wauth}，默认操作者 {server.actor}）",
         flush=True,
     )
     try:
@@ -226,7 +242,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         pass
     finally:
         server.stop()
-    print("仓库浏览服务已停止")
+    print("仓库服务已停止")
     return 0
 
 
@@ -543,12 +559,23 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--verbose", action="store_true", help="输出访问日志")
     serve.set_defaults(func=_cmd_cas_serve)
 
-    serve_p = sub.add_parser("serve", help="启动仓库浏览服务（只读 JSON API + 单页网页）")
+    serve_p = sub.add_parser("serve", help="启动仓库服务（JSON API + 单页网页，可读可写）")
     serve_p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     serve_p.add_argument(
         "--port", type=int, default=WEB_DEFAULT_PORT, help=f"监听端口（默认 {WEB_DEFAULT_PORT}；0 表示随机空闲端口）"
     )
-    serve_p.add_argument("--token", help="可选 Bearer token（默认取环境变量 ZCWT_CAS_TOKEN）")
+    serve_p.add_argument("--token", help="可选读令牌 Bearer token（默认取环境变量 ZCWT_CAS_TOKEN）")
+    serve_p.add_argument(
+        "--write-token",
+        help=f"可选写令牌 Bearer token（默认取环境变量 {WEB_WRITE_TOKEN_ENV}；不给则写操作沿用读令牌）",
+    )
+    serve_p.add_argument("--actor", help="未带 X-ZCWT-Actor 请求头时的默认操作者（默认取 ZCWT_USER，再缺省 local）")
+    serve_p.add_argument(
+        "--max-upload",
+        type=int,
+        default=WEB_MAX_UPLOAD_BYTES,
+        help=f"内容上传请求体上限（字节，默认 {WEB_MAX_UPLOAD_BYTES}）",
+    )
     serve_p.add_argument("--verbose", action="store_true", help="输出访问日志")
     serve_p.set_defaults(func=_cmd_serve)
 

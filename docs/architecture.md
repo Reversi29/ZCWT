@@ -86,4 +86,4 @@ ZCWT 是一个基于 Git 的各行业生产资料托管平台。
 | M6.6 | HTTP CAS 端点 | `zcwt cas serve` 暴露 HTTP 接口（块 / 清单读写、服务端完整性校验、可选 Bearer token），`--cas http://…` 走 HTTP，push / pull / fetch 不变；见 `sync.md` 第 6 节 |
 | M6.7 | 协调层共享与流式校验 | `zcwt cas serve` 增加 `/v1/locks`、`/v1/reviews` 协调端点，`--coord` / `ZCWT_COORD_REMOTE` 让锁与审阅跨机共享；`CasStore.put_stream / verify_blob / get_to_file` 与 `Repo.verify`、`pull_cas`、`zcwt export` 改为流式（内存只占一块）；见 `sync.md` 第 6.3 节、`platform.md` 第 6 节 |
 | M7 | SDK 插件化 | facet 合并协议化（`MergeableFacet` / `merge_auto`）；内核 / 驱动 / facet / 类型经 entry points 发现与加载；`zcwt kernels` / `drivers` 列插件；`[project.scripts]`；见 `plugins.md` |
-| M8 | 仓库浏览服务（雏形） | `zcwt serve` 提供只读 HTTP JSON API 与内嵌单页网页：资产列表 / 详情、日志、语义 diff、校验、流式下载、锁与审阅（协调服务不可达时降级）；`Repo.assets / has_rev / has_commits / head / branch`；见 `web.md` |
+| M8 | 仓库服务（雏形） | `zcwt serve` 提供 HTTP JSON API 与内嵌单页网页：读（资产列表 / 详情、类型注册表、日志、语义 diff、校验、流式下载、锁与审阅，协调服务不可达时降级）与写（加锁 / 解锁、发起审阅、评论、结论、提交内容 / 配方、合并到 HEAD）；写接口按 `X-ZCWT-Actor` 走仓库 RBAC、进程内串行，`--write-token` / `ZCWT_WEB_WRITE_TOKEN` 单独保护写操作；网页可配读取令牌、写入令牌、操作者；`Repo.assets / has_rev / has_commits / head / branch`；见 `web.md` |
