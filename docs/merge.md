@@ -113,5 +113,5 @@ merge_asset(repo, asset, theirs, message, kernel=None, base=None, review_id=None
   不保留原文件的排版细节（如空行、引号风格、键顺序）。
 - 表格合并把行当作无身份元素做序列对齐：同一行被两侧改成不同内容即冲突，不做按主键的语义对齐。
 - 不自动生成冲突解决结果，不提供交互式冲突编辑器。
-- 配方合并需要重放内核（`--asset` 走 `CylinderKernel`；其他驱动需在代码里传对应内核）。
+- 配方合并需要重放内核：默认按配方线索自动选择（节点 `meta.source=freecad` → FreeCAD 内核；算子只被一个内核支持 → 该内核；否则圆柱演示内核），也可用 `--kernel` 或环境变量 `ZCWT_KERNEL` 指定。
 - 一次只合并一个资产；不处理多资产之间的依赖顺序。

@@ -64,6 +64,11 @@
 - 内核不支持的算子（如 `pattern.*`）由重放引擎跳过并记入 `degraded`。
 - 本机没有 FreeCAD 时 `execute` 抛 `FreeCADUnavailableError`（`DriverError` 子类）。
 
+重放内核注册表（`src/zcwt/core/kernels.py`）：内置 `cylinder`（默认演示内核）与 `freecad`（来源标记 `freecad`）。
+`kernel_for(recipe)` 的选择顺序：显式 `kernel_id` → 环境变量 `ZCWT_KERNEL` → 节点 `meta.source` 命中的内核
+→ 默认内核（能覆盖配方全部算子时）→ 唯一能覆盖全部算子的内核 → 兜底默认内核（不认识的算子交重放引擎标 `degraded`）。
+CLI 的 `replay / commit / verify / merge` 都走注册表，可用 `--kernel <id>` 指定；未知内核 id 会报错并列出可用内核。
+
 ### 2.4 桥接协议
 
 ```

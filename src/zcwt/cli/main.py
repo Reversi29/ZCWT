@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from zcwt import __version__
+from zcwt.core.kernels import kernel_for
 from zcwt.core.locks import LockError
 from zcwt.core.merge import MergeConflict, MergeError, merge_asset
 from zcwt.core.migrate import MigrationError, import_tree
@@ -18,7 +19,7 @@ from zcwt.core.permissions import PermissionDenied, ROLES
 from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewError, ReviewManager
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel
+from zcwt.drivers.cylinder import CylinderDriver
 from zcwt.drivers.freecad import FreeCADDriver
 from zcwt.core.replay import replay
 from zcwt.ir.validate import ValidationError, validate_document
@@ -50,7 +51,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_replay(args: argparse.Namespace) -> int:
     doc = _load_json(args.recipe)
-    result = replay(doc, CylinderKernel())
+    result = replay(doc, kernel_for(doc, args.kernel))
     print(f"rebuild_hash: {result.rebuild_hash}")
     print(f"ok: {result.ok}  degraded: {list(result.degraded)}  unresolved: {list(result.unresolved)}")
     if args.out:
@@ -88,7 +89,8 @@ def _cmd_commit(args: argparse.Namespace) -> int:
         print(f"commit: {info.sha[:12]}  asset: {info.asset}  type: {info.type}")
         print(f"content_hash: {info.content_hash}")
         return 0
-    info = repo.commit_asset(args.asset, _load_json(args.file), CylinderKernel(), args.message)
+    doc = _load_json(args.file)
+    info = repo.commit_asset(args.asset, doc, kernel_for(doc, args.kernel), args.message)
     print(f"commit: {info.sha[:12]}  asset: {info.asset}")
     print(f"rebuild_hash: {info.rebuild_hash}")
     return 0
@@ -121,7 +123,9 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     repo = Repo(args.repo)
-    result = repo.verify(args.asset, args.rev, CylinderKernel())
+    kind = repo.kind(args.asset, args.rev)
+    kernel = kernel_for(repo.read_recipe(args.asset, args.rev), args.kernel) if kind == "recipe" else None
+    result = repo.verify(args.asset, args.rev, kernel)
     print(f"rebuild_hash: {result.rebuild_hash}")
     print(f"stored_hash : {result.stored_hash}")
     if result.ok:
@@ -281,7 +285,7 @@ def _cmd_merge(args: argparse.Namespace) -> int:
             args.asset,
             args.theirs,
             args.message,
-            kernel=CylinderKernel(),
+            kernel=kernel_for(None, args.kernel) if args.kernel else None,
             base=args.base,
             review_id=args.review,
         )
@@ -313,8 +317,9 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("path", nargs="?", default=".")
     init.set_defaults(func=_cmd_init)
 
-    replay_p = sub.add_parser("replay", help="用演示内核重放一份配方")
+    replay_p = sub.add_parser("replay", help="重放一份配方（按配方线索选内核，可用 --kernel / ZCWT_KERNEL 指定）")
     replay_p.add_argument("recipe")
+    replay_p.add_argument("--kernel", help="指定重放内核（cylinder / freecad）")
     replay_p.add_argument("--out", help="把重建结果写到文件")
     replay_p.set_defaults(func=_cmd_replay)
 
@@ -328,6 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     commit_p.add_argument("file", metavar="FILE", help="配方 IR（无 --type）或原始文件（有 --type）")
     commit_p.add_argument("--asset", required=True)
     commit_p.add_argument("--type", dest="type", help="资产类型（如 paper / dataset / video），给出时按内容资产提交")
+    commit_p.add_argument("--kernel", help="配方资产的重放内核（默认按配方线索自动选择）")
     commit_p.add_argument("-m", "--message", required=True)
     commit_p.set_defaults(func=_cmd_commit)
 
@@ -343,6 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify_p = sub.add_parser("verify", help="校验资产（配方重放 / 快照完整性）")
     verify_p.add_argument("--asset", required=True)
     verify_p.add_argument("rev", nargs="?", default="HEAD")
+    verify_p.add_argument("--kernel", help="配方资产的重放内核（默认按配方线索自动选择）")
     verify_p.set_defaults(func=_cmd_verify)
 
     meta_p = sub.add_parser("meta", help="查看资产元数据（类型、facet、身份）")
@@ -415,6 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge_p.add_argument("-m", "--message", required=True)
     merge_p.add_argument("--base", help="三路合并的基线版本（默认取 git merge-base）")
     merge_p.add_argument("--review", help="manual 合并策略需要的已批准审阅 id")
+    merge_p.add_argument("--kernel", help="配方资产的重放内核（默认按配方线索自动选择）")
     merge_p.set_defaults(func=_cmd_merge)
 
     return parser

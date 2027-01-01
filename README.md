@@ -21,7 +21,10 @@ ZCWT_USER=bob   python3 -m zcwt.cli review open --asset <asset> --title "初审"
 ZCWT_USER=alice python3 -m zcwt.cli review decide r-0001 --verdict approved
 python3 -m zcwt.cli import <dir> -m "从旧仓库导入"   # 目录 / Git 仓库 → 内容资产
 python3 -m zcwt.cli merge --asset <id> <theirs> -m "合并" [--base REV] [--review ID]   # 语义合并
+python3 -m zcwt.cli replay <ir.json> [--kernel cylinder|freecad]   # 重放配方（默认按配方线索选内核）
 ```
+
+提交作者取当前用户 `ZCWT_USER`（默认 `local`），邮箱为 `<actor>@zcwt.local`；提交只带 `assets/` 下的改动。
 
 平台能力说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`。
 

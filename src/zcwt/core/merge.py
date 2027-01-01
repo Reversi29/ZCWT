@@ -19,6 +19,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
+from zcwt.core.kernels import kernel_for
 from zcwt.core.repo import CommitInfo, Repo, RepoError
 from zcwt.core.reviews import ReviewManager
 from zcwt.facets.dataset import merge_dataset, serialize_dataset
@@ -240,9 +241,10 @@ def _adopt_theirs(
     message: str,
 ) -> CommitInfo:
     if kind == "recipe":
+        recipe = repo.read_recipe(asset_id, theirs)
         if kernel is None:
-            raise MergeError("配方资产合并需要重放内核")
-        return repo.commit_asset(asset_id, repo.read_recipe(asset_id, theirs), kernel, message)
+            kernel = kernel_for(recipe)
+        return repo.commit_asset(asset_id, recipe, kernel, message)
     meta = repo.read_meta(asset_id, theirs)
     if meta is None:
         raise MergeError(f"资产 {asset_id} 缺少类型元数据")
@@ -258,8 +260,6 @@ def _merge_recipe(
     kernel: Kernel | None,
     message: str,
 ) -> MergeOutcome:
-    if kernel is None:
-        raise MergeError("配方资产合并需要重放内核")
     base_doc = repo.read_recipe(asset_id, base) if _has_asset(repo, asset_id, base) else {"nodes": []}
     result = merge_documents(
         base_doc,
@@ -269,6 +269,8 @@ def _merge_recipe(
     if not result.ok:
         raise MergeConflict(result.conflicts)
     assert result.doc is not None
+    if kernel is None:
+        kernel = kernel_for(result.doc)
     info = repo.commit_asset(asset_id, result.doc, kernel, message)
     return MergeOutcome(asset_id, base, ours, theirs, "recipe", "ir", commit=info)
 

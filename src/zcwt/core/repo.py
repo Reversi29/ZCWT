@@ -34,7 +34,7 @@ from zcwt.sdk.kernel import Kernel
 
 ASSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 POINTER_VERSION = "zcwt-cas/v1"
-_IDENTITY = ("-c", "user.name=zcwt", "-c", "user.email=zcwt@localhost")
+_EMAIL_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class RepoError(RuntimeError):
@@ -120,12 +120,17 @@ class Repo:
             encoding="utf-8",
         )
 
+    def _ident(self) -> tuple[str, ...]:
+        """提交身份：作者名即 actor，邮箱由 actor 派生（非安全字符折叠为 -）。"""
+        local = _EMAIL_SAFE_RE.sub("-", self.actor).strip("-") or "local"
+        return ("-c", f"user.name={self.actor}", "-c", f"user.email={local}@zcwt.local")
+
     def commit_paths(self, paths: list[str], message: str) -> str:
-        """提交指定路径（相对仓库根）的变更，返回 commit sha。"""
+        """只提交指定路径（相对仓库根）的变更，返回 commit sha；其他已暂存改动不随本次提交。"""
         _git(self.root, "add", "-A", "--", *paths)
         if not _git(self.root, "status", "--porcelain", "--", *paths).strip():
             raise RepoError("没有变更可提交")
-        _git(self.root, *_IDENTITY, "commit", "-q", "-m", message)
+        _git(self.root, *self._ident(), "commit", "-q", "-m", message, "--", *paths)
         return _git(self.root, "rev-parse", "HEAD").strip()
 
     def _commit(self, asset_id: str, message: str) -> str:

@@ -29,6 +29,12 @@
   | `owner` | + `admin` |
 
 - 当前用户：`Repo(actor=...)` 或环境变量 `ZCWT_USER`，默认 `local`。
+- 提交身份：作者名即 `actor`，邮箱由 `actor` 派生——非 `[A-Za-z0-9._-]` 字符折叠为 `-`
+  （如 `alice/bob@example.com` → `alice-bob-example.com@zcwt.local`）。提交时用
+  `git -c user.name=... -c user.email=...` 覆盖，不依赖全局 git 配置。
+- 提交范围：所有提交走 `Repo.commit_paths`，只提交 `assets/` 下的改动
+  （`git add -A -- assets` 后 `git commit -- assets`）；工作区里其他已暂存改动留在暂存区，
+  不随本次提交，也不会被吞掉。
 - **单用户本地模式**：没有 `members.json` 时所有动作放行；第一次 `member add`
   时调用者自动成为 `owner`，策略随即生效。
 - 已登记的未授权用户按 `viewer` 处理；未登记用户同样按 `viewer` 处理。

@@ -112,3 +112,89 @@ def test_two_assets_in_one_repo(repo):
     assert repo.read_recipe("cyl-b")["asset"]["id"] == "cyl-b"
     assert [c.message for c in repo.log("cyl-a")] == ["a"]
     assert [c.message for c in repo.log("cyl-b")] == ["b"]
+
+
+def _author(repo: Repo, rev: str = "HEAD") -> tuple[str, str]:
+    out = subprocess.run(
+        ["git", "-C", str(repo.root), "log", "-1", "--format=%an%x00%ae", rev],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    name, _, email = out.partition("\x00")
+    return name, email
+
+
+def test_commit_author_is_actor(workdir):
+    repo = Repo.init(workdir / "r", actor="alice")
+    repo.commit_asset("cyl-001", cylinder_ir(10, 20), KERNEL, "init")
+    assert _author(repo) == ("alice", "alice@zcwt.local")
+
+
+def test_commit_author_defaults_to_local(workdir, monkeypatch):
+    monkeypatch.delenv("ZCWT_USER", raising=False)
+    repo = Repo.init(workdir / "r")
+    assert repo.actor == "local"
+    repo.commit_asset("cyl-001", cylinder_ir(10, 20), KERNEL, "init")
+    assert _author(repo) == ("local", "local@zcwt.local")
+
+
+def test_commit_email_sanitized(workdir):
+    repo = Repo.init(workdir / "r", actor="张三 @ studio")
+    repo.commit_asset("cyl-001", cylinder_ir(10, 20), KERNEL, "init")
+    name, email = _author(repo)
+    assert name == "张三 @ studio"
+    assert email == "studio@zcwt.local"
+
+
+def test_commit_email_unsafe_chars_folded(workdir):
+    repo = Repo.init(workdir / "r", actor="alice/bob@example.com")
+    repo.commit_asset("cyl-001", cylinder_ir(10, 20), KERNEL, "init")
+    assert _author(repo) == ("alice/bob@example.com", "alice-bob-example.com@zcwt.local")
+
+
+def test_commit_scope_leaves_other_staged_changes(repo):
+    """提交资产时只带 assets/ 的改动，工作区里其他已暂存改动不随本次提交。"""
+    repo.commit_asset("cyl-001", cylinder_ir(10, 20), KERNEL, "init")
+    stray = repo.root / "notes.txt"
+    stray.write_text("staged but unrelated\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo.root), "add", "notes.txt"], check=True)
+
+    repo.commit_asset("cyl-002", cylinder_ir(5, 8, asset_id="cyl-002"), KERNEL, "second")
+
+    tree = subprocess.run(
+        ["git", "-C", str(repo.root), "ls-tree", "-r", "--name-only", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "notes.txt" not in tree
+    assert "assets/cyl-002/recipe.json" in tree
+    status = subprocess.run(
+        ["git", "-C", str(repo.root), "status", "--porcelain", "notes.txt"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert status.startswith("A ")  # 仍在暂存区，未被吞掉
+
+
+def test_commit_paths_only_given_paths(repo):
+    """commit_paths 只提交指定路径；同一时刻对其他路径的改动不进入本次提交。"""
+    repo.commit_asset("cyl-001", cylinder_ir(10, 20), KERNEL, "init")
+    other = repo.root / "assets" / "cyl-001" / "extra.txt"
+    other.write_text("unrelated\n", encoding="utf-8")
+    recipe_path = repo.root / "assets" / "cyl-001" / "recipe.json"
+    doc = json.loads(recipe_path.read_text(encoding="utf-8"))
+    doc["asset"]["name"] = "圆柱-改"
+    recipe_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    sha = repo.commit_paths(["assets/cyl-001/recipe.json"], "only recipe")
+
+    tree = subprocess.run(
+        ["git", "-C", str(repo.root), "ls-tree", "-r", "--name-only", sha],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "assets/cyl-001/recipe.json" in tree
+    assert "assets/cyl-001/extra.txt" not in tree
