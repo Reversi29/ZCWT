@@ -7,6 +7,7 @@ demo:
 	python3 scripts/demo_freecad.py
 	python3 scripts/demo_typed.py
 	python3 scripts/demo_platform.py
+	python3 scripts/demo_merge.py
 
 spdx:
 	python3 scripts/check_spdx.py

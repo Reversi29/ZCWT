@@ -6,7 +6,7 @@
 
 ```sh
 make check                                    # SPDX 文件头检查 + 测试
-make demo                                     # 圆柱 + FreeCAD + 论文端到端演示
+make demo                                     # 圆柱 + FreeCAD + 论文 + 平台能力 + 语义合并端到端演示
 python3 -m zcwt.cli types                     # 列出内置类型
 python3 -m zcwt.cli types show paper          # 查看类型详情
 python3 -m zcwt.cli ir validate <ir.json>     # 校验一份配方 IR
@@ -20,9 +20,10 @@ ZCWT_USER=bob   python3 -m zcwt.cli lock acquire <asset> --reason "编辑中"
 ZCWT_USER=bob   python3 -m zcwt.cli review open --asset <asset> --title "初审"
 ZCWT_USER=alice python3 -m zcwt.cli review decide r-0001 --verdict approved
 python3 -m zcwt.cli import <dir> -m "从旧仓库导入"   # 目录 / Git 仓库 → 内容资产
+python3 -m zcwt.cli merge --asset <id> <theirs> -m "合并" [--base REV] [--review ID]   # 语义合并
 ```
 
-平台能力说明见 `docs/platform.md`。
+平台能力说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`。
 
 FreeCAD 重放需要本机可用的 `freecadcmd`（或用环境变量 `ZCWT_FREECAD` 指定）；没有 FreeCAD 时提取走纯 Python 降级读取，详见 `docs/drivers.md`。
 

@@ -12,6 +12,7 @@ from typing import Any
 
 from zcwt import __version__
 from zcwt.core.locks import LockError
+from zcwt.core.merge import MergeConflict, MergeError, merge_asset
 from zcwt.core.migrate import MigrationError, import_tree
 from zcwt.core.permissions import PermissionDenied, ROLES
 from zcwt.core.registry import RegistryError, default_registry
@@ -272,6 +273,30 @@ def _cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_merge(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    try:
+        outcome = merge_asset(
+            repo,
+            args.asset,
+            args.theirs,
+            args.message,
+            kernel=CylinderKernel(),
+            base=args.base,
+            review_id=args.review,
+        )
+    except MergeConflict as exc:
+        print(json.dumps({"conflicts": exc.conflicts}, ensure_ascii=False, indent=2))
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"merge: {outcome.strategy}  asset: {outcome.asset}  {outcome.ours} <- {outcome.theirs}")
+    if outcome.commit is None:
+        print("无需新提交" if outcome.strategy in ("identical", "up-to-date") else "已合并")
+    else:
+        print(f"commit: {outcome.commit.sha[:12]}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zcwt", description="ZCWT 命令行")
     parser.add_argument("--version", action="version", version=f"zcwt {__version__}")
@@ -384,6 +409,14 @@ def build_parser() -> argparse.ArgumentParser:
     import_p.add_argument("--default-type", default="binary", help="未知扩展名的类型（默认 binary）")
     import_p.set_defaults(func=_cmd_import)
 
+    merge_p = sub.add_parser("merge", help="把另一版本的资产变更合并进 HEAD（语义三路合并 / 审阅门禁）")
+    merge_p.add_argument("--asset", required=True)
+    merge_p.add_argument("theirs", metavar="THEIRS", help="待合并的版本")
+    merge_p.add_argument("-m", "--message", required=True)
+    merge_p.add_argument("--base", help="三路合并的基线版本（默认取 git merge-base）")
+    merge_p.add_argument("--review", help="manual 合并策略需要的已批准审阅 id")
+    merge_p.set_defaults(func=_cmd_merge)
+
     return parser
 
 
@@ -405,6 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         LockError,
         ReviewError,
         MigrationError,
+        MergeError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

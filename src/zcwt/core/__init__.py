@@ -4,6 +4,7 @@
 
 from zcwt.core.asset import Asset, AssetMeta
 from zcwt.core.cas import BlobRef, CasStore
+from zcwt.core.merge import MergeConflict, MergeError, MergeOutcome, merge_asset
 from zcwt.core.registry import RegistryError, TypeDescriptor, TypeRegistry, default_registry
 from zcwt.core.replay import ReplayResult, rebuild_hash, replay
 from zcwt.core.repo import CommitInfo, Repo, RepoError, VerifyResult
@@ -14,6 +15,9 @@ __all__ = [
     "BlobRef",
     "CasStore",
     "CommitInfo",
+    "MergeConflict",
+    "MergeError",
+    "MergeOutcome",
     "RegistryError",
     "Repo",
     "RepoError",
@@ -22,6 +26,7 @@ __all__ = [
     "TypeRegistry",
     "VerifyResult",
     "default_registry",
+    "merge_asset",
     "rebuild_hash",
     "replay",
 ]

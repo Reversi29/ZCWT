@@ -1,0 +1,89 @@
+# 语义合并（M5）
+
+把 `theirs` 版本的资产变更并入当前 `HEAD`（`ours`）。核心思路是：
+**能按语义归并就按语义归并，归并不了就按类型策略走审阅或锁，冲突时不做任何提交。**
+
+- 实现：`src/zcwt/ir/merge.py`（IR 三路合并）、`src/zcwt/facets/text.py`（行级三路合并 `merge_text`）、
+  `src/zcwt/core/merge.py`（仓库层 `merge_asset`）。
+- 入口：`zcwt merge --asset <id> <THEIRS> -m <说明> [--base REV] [--review ID]`。
+
+## 1. 总体流程
+
+```
+merge_asset(repo, asset, theirs, message, kernel=None, base=None, review_id=None)
+  1. 权限：要求 commit；资产被他人锁定则拒绝
+  2. ours = HEAD；theirs 必须是已知版本；两版资产种类必须一致
+  3. base = --base 或 git merge-base(ours, theirs)
+  4. 比较三版快照 oid：
+     - ours == theirs            → identical（无新提交）
+     - ours == base              → fast-forward：直接采纳 theirs（无需审阅）
+     - theirs == base            → up-to-date（无新提交）
+     - 否则进入三路合并（需要 base；没有共同祖先则报错）
+  5. 按资产种类 / 类型 merge 策略分流（见第 2、3 节）
+```
+
+## 2. 配方资产：IR 三路语义合并
+
+节点以持久 id 对齐，逐节点、逐字段归并：
+
+| 情形 | 结果 |
+| --- | --- |
+| 只有一侧改了节点 | 取改动侧 |
+| 两侧改成一样 | 取该结果 |
+| 两侧改了同一节点的不同字段 / 不同 `params` 键 | 字段级 / 参数键级合并 |
+| 两侧把同一字段或同一 `params` 键改成不同值 | 冲突 `field.conflict` / `param.conflict` |
+| 一侧删除、另一侧未改 | 删除 |
+| 一侧删除、另一侧修改 | 冲突 `node.modify-delete` |
+| 两侧各自新增不同 id 的节点 | 都保留（base 顺序 → ours 新增 → theirs 新增） |
+| 同一 id 两侧新增且内容不同 | 冲突 `node.add-add` |
+| 文档级字段（`irVersion` / `output` / `extensions`）两侧改不同 | 冲突 `doc.conflict` |
+| `asset` 字段两侧改不同 | 冲突 `asset.conflict` |
+| `parameters` 按 `name` 键归并，同名两侧改不同 | 冲突 `paramset.conflict` |
+
+合并结果必须通过 IR 校验（引用完整、无环），否则返回 `graph.invalid` 冲突、`ok=False`、`doc=None`。
+
+提交前会用内核重放合并后的配方，写入新的 `rebuild_hash` 与快照；
+校验不通过（如重放抛错）则不提交。
+
+## 3. 内容资产：按类型的 `merge` 策略
+
+类型描述符里的 `merge`（`auto` / `manual` / `lock`）在这里第一次落地：
+
+| 策略 | 行为 |
+| --- | --- |
+| `auto` | 类型含 `text` facet 时做行级三路合并；暂不支持其他 facet 的自动合并（报错提示手工合并） |
+| `manual` | 需要 `--review <id>`：审阅必须针对该资产、状态为 `approved`、且其 `from..to` 解析后的提交对与 `ours..theirs` 一致；通过后采纳 theirs |
+| `lock` | 只能由该资产的锁持有人执行；通过后采纳 theirs |
+| 未知策略 | 报错 |
+
+文本行级三路合并（`merge_text`，保留行尾换行）：
+
+- 只有一侧改动的行区间 → 取该侧；
+- 两侧改动同一区间且结果相同 → 取一次；
+- 两侧改动同一区间且结果不同（含同点插入不同内容）→ 冲突 `text.conflict`
+  （记录行号与 `base` / `ours` / `theirs` 片段）。
+
+## 4. 冲突处理
+
+- 冲突抛 `MergeConflict`（`conflicts` 属性带明细），**不做任何提交**，`HEAD` 不变；
+- CLI 把冲突明细以 JSON 打到 stdout，返回 1；
+- 当前版本不提供自动的「选 ours / 选 theirs」冲突解决：调用方按明细手工修改后
+  重新 `commit`，或调整版本后重新 `merge`。
+
+## 5. 审阅门禁
+
+`manual` 策略复用 M4 的审阅（`.zcwt/reviews.json`）：
+
+1. 贡献者发起审阅：`zcwt review open --asset <id> --from <ours> --to <theirs> --title ...`
+2. 审阅人评论、给出结论：`zcwt review decide <id> --verdict approved`
+3. 合并时带 `--review <id>`。
+
+校验项：资产一致、状态 `approved`、审阅版本范围与待合并版本一致（`from..to` 与
+`ours..theirs` 按解析后的提交 sha 比较，两个方向都接受）。任一项不满足都拒绝合并。
+
+## 6. 限制（v0.1）
+
+- `auto` 策略只实现了 text facet 的行级合并；dataset / timeline 等仍是手工合并。
+- 不自动生成冲突解决结果，不提供交互式冲突编辑器。
+- 配方合并需要重放内核（`--asset` 走 `CylinderKernel`；其他驱动需在代码里传对应内核）。
+- 一次只合并一个资产；不处理多资产之间的依赖顺序。

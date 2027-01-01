@@ -80,3 +80,4 @@ ZCWT 是一个基于 Git 的各行业生产资料托管平台。
 | M3 | 类型注册表落地 | Text / StructuredDoc / Image / TimeBasedMedia / Dataset 五个基础族可注册 |
 | M3.5 | 仓库层接入类型注册表 | 论文 / 数据集 / 时间线可按类型提交、facet 语义 diff、快照完整性校验 |
 | M4 | 平台能力（初版） | 权限（`members.json` RBAC）、本地独占锁、审阅、目录 / Git 仓库导入；见 `platform.md` |
+| M5 | 语义合并（初版） | IR 三路语义合并 + 文本行级三路合并；按类型 `merge` 策略走 auto / manual（审阅门禁）/ lock；冲突不提交；见 `merge.md` |
