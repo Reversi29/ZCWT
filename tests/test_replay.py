@@ -59,6 +59,24 @@ def test_refs_make_replay_unresolved():
     assert result.unresolved == ("n2",)
 
 
+def test_kernel_declaring_rebind_refs_is_not_unresolved():
+    class RebindKernel:
+        name = "test.rebind"
+        rebind_refs = True
+
+        def supports(self, op):
+            return op == "feature.extrude"
+
+        def execute(self, doc):
+            return b"{}"
+
+    doc = cylinder_ir(10, 20)
+    doc["nodes"][1]["refs"] = [{"kind": "edge", "hint": {"freecad": "Edge1"}}]
+    result = replay(doc, RebindKernel())
+    assert result.ok
+    assert result.unresolved == ()
+
+
 def test_invalid_doc_raises():
     with pytest.raises(ValidationError):
         replay({"irVersion": "0.1"}, CylinderKernel())

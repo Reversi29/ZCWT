@@ -4,6 +4,7 @@ check: spdx test
 
 demo:
 	python3 scripts/demo_cylinder.py
+	python3 scripts/demo_freecad.py
 	python3 scripts/demo_typed.py
 
 spdx:

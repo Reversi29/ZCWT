@@ -7,5 +7,6 @@ ZCWT 平台的设计文档，按阅读顺序排列：
 | [architecture.md](./architecture.md) | 架构总览：分层、关键决策、一次提交的完整生命周期、路线图 |
 | [ir-spec.md](./ir-spec.md) | 配方 IR 规范 v0.1：节点模型、核心算子集、方言扩展、diff 输出 |
 | [type-registry.md](./type-registry.md) | 类型注册表与 facet 接口：继承与回退、身份、合并策略、类型树 |
+| [drivers.md](./drivers.md) | 驱动接口与 FreeCAD 接入：映射规则、桥接协议、重放内核与限制 |
 
 文档本身以 CC-BY-SA-4.0 授权，见 `LICENSES/README.md`。

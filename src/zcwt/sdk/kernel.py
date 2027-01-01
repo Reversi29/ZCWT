@@ -13,7 +13,12 @@ from typing import Any, Protocol, runtime_checkable
 
 @runtime_checkable
 class Kernel(Protocol):
-    """重放内核。"""
+    """重放内核。
+
+    可选能力声明 rebind_refs = True：内核自己按 refs.hint 做拓扑重绑定，
+    此时重放引擎不再把带 refs 的节点一律判为 unresolved；
+    绑定失败应由内核在 execute 时抛出 DriverError。
+    """
 
     name: str
 

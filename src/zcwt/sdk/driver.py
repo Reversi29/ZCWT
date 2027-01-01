@@ -12,6 +12,10 @@ from typing import Any, Protocol, runtime_checkable
 VALID_MODES = frozenset({"recipe", "hybrid", "snapshot"})
 
 
+class DriverError(RuntimeError):
+    """驱动提取、桥接或重放失败。"""
+
+
 @runtime_checkable
 class Driver(Protocol):
     """文件类型驱动。"""

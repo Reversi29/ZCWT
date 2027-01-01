@@ -37,7 +37,11 @@ def replay(doc: dict[str, Any], kernel: Kernel) -> ReplayResult:
         raise ValidationError(errors)
 
     degraded = tuple(n["id"] for n in doc["nodes"] if not kernel.supports(n["op"]))
-    unresolved = tuple(n["id"] for n in doc["nodes"] if kernel.supports(n["op"]) and n.get("refs"))
+    if getattr(kernel, "rebind_refs", False):
+        # 内核自行按 refs.hint 重绑定；绑定失败会在 execute 时抛错
+        unresolved: tuple[str, ...] = ()
+    else:
+        unresolved = tuple(n["id"] for n in doc["nodes"] if kernel.supports(n["op"]) and n.get("refs"))
 
     snapshot = kernel.execute(doc)
     return ReplayResult(

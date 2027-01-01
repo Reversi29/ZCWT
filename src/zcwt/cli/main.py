@@ -13,9 +13,11 @@ from typing import Any
 from zcwt import __version__
 from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
-from zcwt.drivers.cylinder import CylinderKernel
+from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel
+from zcwt.drivers.freecad import FreeCADDriver
 from zcwt.core.replay import replay
 from zcwt.ir.validate import ValidationError, validate_document
+from zcwt.sdk.driver import DriverError
 
 
 def _load_json(path: str) -> Any:
@@ -50,6 +52,24 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         Path(args.out).write_bytes(result.snapshot)
         print(f"重建结果已写入：{args.out}")
     return 0 if result.ok else 1
+
+
+def _cmd_extract(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    driver_id = args.driver or ("freecad" if path.suffix.lower() == ".fcstd" else "cylinder")
+    if driver_id == "freecad":
+        ir = FreeCADDriver().extract(str(path))
+    elif driver_id == "cylinder":
+        ir = CylinderDriver().extract(str(path))
+    else:
+        raise DriverError(f"未知驱动：{driver_id}")
+    text = json.dumps(ir, ensure_ascii=False, indent=2) + "\n"
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"已提取配方：{args.out}")
+    else:
+        print(text, end="")
+    return 0
 
 
 def _cmd_commit(args: argparse.Namespace) -> int:
@@ -175,6 +195,12 @@ def build_parser() -> argparse.ArgumentParser:
     replay_p.add_argument("--out", help="把重建结果写到文件")
     replay_p.set_defaults(func=_cmd_replay)
 
+    extract_p = sub.add_parser("extract", help="从原生文件提取配方 IR（.FCStd → FreeCAD 驱动）")
+    extract_p.add_argument("file")
+    extract_p.add_argument("--driver", choices=["freecad", "cylinder"], help="驱动（默认按扩展名推断）")
+    extract_p.add_argument("-o", "--out", help="把配方 IR 写到文件")
+    extract_p.set_defaults(func=_cmd_extract)
+
     commit_p = sub.add_parser("commit", help="提交资产：配方 IR，或按 --type 提交原始文件")
     commit_p.add_argument("file", metavar="FILE", help="配方 IR（无 --type）或原始文件（有 --type）")
     commit_p.add_argument("--asset", required=True)
@@ -225,6 +251,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(func(args))
-    except (RepoError, ValidationError, RegistryError) as exc:
+    except (RepoError, ValidationError, RegistryError, DriverError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
