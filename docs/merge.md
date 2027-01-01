@@ -51,17 +51,41 @@ merge_asset(repo, asset, theirs, message, kernel=None, base=None, review_id=None
 
 | 策略 | 行为 |
 | --- | --- |
-| `auto` | 类型含 `text` facet 时做行级三路合并；暂不支持其他 facet 的自动合并（报错提示手工合并） |
+| `auto` | 按类型的生效 facet 选择语义合并器：`text` → 行级合并；`dataset` → 表格合并；`timeline` → 时间线合并；都没有则报错提示手工合并 |
 | `manual` | 需要 `--review <id>`：审阅必须针对该资产、状态为 `approved`、且其 `from..to` 解析后的提交对与 `ours..theirs` 一致；通过后采纳 theirs |
 | `lock` | 只能由该资产的锁持有人执行；通过后采纳 theirs |
 | 未知策略 | 报错 |
 
-文本行级三路合并（`merge_text`，保留行尾换行）：
+`auto` 的分派顺序：`text` → `dataset` → `timeline`（如 `paper` 含 text facet 仍走文本合并）。
+三种合并器共用同一套序列三路归并内核（`src/zcwt/facets/sequence.py` 的 `merge_sequences`）：
+只有一侧改动的区间取该侧；两侧改动同一区间且结果相同取一次；否则冲突。
+合并结果会重新序列化后提交（CSV 用 `\n` 换行与标准最小引号规则，时间线 JSON 两空格缩进）。
 
-- 只有一侧改动的行区间 → 取该侧；
-- 两侧改动同一区间且结果相同 → 取一次；
-- 两侧改动同一区间且结果不同（含同点插入不同内容）→ 冲突 `text.conflict`
-  （记录行号与 `base` / `ours` / `theirs` 片段）。
+### 3.1 文本（`text` facet，`merge_text`）
+
+按行（保留行尾换行）做序列三路合并；冲突 `text.conflict`，记录行号与 `base` / `ours` / `theirs` 片段。
+相邻改动不算重叠：一侧改某行、另一侧在紧邻处插入，可先后应用；只有区间相交、或两侧在同一点插入不同内容才冲突。
+
+### 3.2 表格（`dataset` facet，`merge_dataset`）
+
+- `schema`（表头）：三路归并；两侧改成不同 schema → `schema.conflict`；
+  一侧改 schema、另一侧又改了行数据 → `schema.conflict`（列含义可能已变，无法自动合并）；
+- `rows`：按行序列三路合并（行即元素）；重叠且结果不同 → `row.conflict`（行号 + 三方片段）；
+- 合并后每行列数必须与 schema 一致，否则 `dataset.invalid`。
+
+### 3.3 时间线（`timeline` facet，`merge_timeline`）
+
+- `clip` 以 `id` 对齐，逐字段归并（所在轨道视为 clip 的 `__track__` 字段）：
+  两侧改同一字段为不同值 → `clip.conflict`；同 id 两侧新增且不同 → `clip.add-add`；
+  一侧删除、另一侧修改 → `clip.modify-delete`；一侧删除、另一侧未改 → 删除；两侧改同一字段为同值 → 取该值；
+- 轨道以 `name` 对齐，元数据逐字段归并（冲突 `track.conflict`）；
+  一侧删轨道、另一侧改了该轨道里的 clip → `track.modify-delete`（同时报 clip 级冲突）；
+- 文档级其他键（如 `fps`）三路归并，冲突 `timeline.conflict`；
+- 合并后 clip 引用的轨道必须存在，否则 `timeline.invalid`；
+- 顺序：轨道按 base → ours 新增 → theirs 新增；轨道内 clip 按 base → ours → theirs 的出现顺序。
+
+`auto` 合并要求基线可解析：若基线版本缺失或任一版无法解析为语义模型，
+分别报 `dataset.base-missing` / `timeline.base-missing` 冲突（文本类型沿用空基线）。
 
 ## 4. 冲突处理
 
@@ -83,7 +107,11 @@ merge_asset(repo, asset, theirs, message, kernel=None, base=None, review_id=None
 
 ## 6. 限制（v0.1）
 
-- `auto` 策略只实现了 text facet 的行级合并；dataset / timeline 等仍是手工合并。
+- `auto` 策略覆盖 `text` / `dataset` / `timeline` 三个 facet；其他 facet（如 `structure` / `citation`）不单独合并，
+  由所在类型的 text facet 合并结果承载。
+- 表格与时间线合并后按规范格式重新序列化（CSV 列序保持 schema 顺序、`\n` 换行；时间线 JSON 两空格缩进），
+  不保留原文件的排版细节（如空行、引号风格、键顺序）。
+- 表格合并把行当作无身份元素做序列对齐：同一行被两侧改成不同内容即冲突，不做按主键的语义对齐。
 - 不自动生成冲突解决结果，不提供交互式冲突编辑器。
 - 配方合并需要重放内核（`--asset` 走 `CylinderKernel`；其他驱动需在代码里传对应内核）。
 - 一次只合并一个资产；不处理多资产之间的依赖顺序。

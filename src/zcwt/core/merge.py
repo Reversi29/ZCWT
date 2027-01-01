@@ -21,7 +21,9 @@ from typing import Any
 
 from zcwt.core.repo import CommitInfo, Repo, RepoError
 from zcwt.core.reviews import ReviewManager
+from zcwt.facets.dataset import merge_dataset, serialize_dataset
 from zcwt.facets.text import merge_text
+from zcwt.facets.timeline import merge_timeline, serialize_timeline
 from zcwt.ir.merge import merge_documents
 from zcwt.sdk.kernel import Kernel
 
@@ -137,23 +139,11 @@ def merge_asset(
     has_base_asset = has_base
 
     if strategy == "auto":
-        facets = repo.registry.effective_facets(type_id)
-        if "text" not in facets:
-            raise MergeError(
-                f"类型 {type_id} 的合并策略为 auto，但暂不支持该类型的语义合并，请手工合并后提交"
-            )
-        base_data = repo.read_snapshot(asset_id, base) if has_base_asset else b""
-        try:
-            base_text = base_data.decode("utf-8")
-            ours_text = repo.read_snapshot(asset_id, ours).decode("utf-8")
-            theirs_text = repo.read_snapshot(asset_id, theirs).decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise MergeError(f"内容不是合法 UTF-8，无法自动合并：{exc}") from exc
-        result = merge_text(base_text, ours_text, theirs_text)
-        if not result.ok:
-            raise MergeConflict(result.conflicts)
-        info = repo.commit_content(asset_id, (result.text or "").encode("utf-8"), type_id, message)
-        return MergeOutcome(asset_id, base, ours, theirs, kind, "text", commit=info)
+        merged_bytes, strategy_name = _merge_auto(
+            repo, asset_id, type_id, base, ours, theirs, has_base_asset
+        )
+        info = repo.commit_content(asset_id, merged_bytes, type_id, message)
+        return MergeOutcome(asset_id, base, ours, theirs, kind, strategy_name, commit=info)
 
     if strategy == "manual":
         _require_approved_review(repo, review_id, asset_id, ours, theirs)
@@ -173,6 +163,72 @@ def merge_asset(
         return MergeOutcome(asset_id, base, ours, theirs, kind, "lock", commit=info)
 
     raise MergeError(f"未知合并策略：{strategy!r}")
+
+
+def _merge_auto(
+    repo: Repo,
+    asset_id: str,
+    type_id: str,
+    base: str,
+    ours: str,
+    theirs: str,
+    has_base_asset: bool,
+) -> tuple[bytes, str]:
+    """auto 策略：按类型的生效 facet 选择语义合并器，返回（合并后的字节, 策略名）。"""
+    facets = repo.registry.effective_facets(type_id)
+    base_data = repo.read_snapshot(asset_id, base) if has_base_asset else b""
+    ours_data = repo.read_snapshot(asset_id, ours)
+    theirs_data = repo.read_snapshot(asset_id, theirs)
+
+    if "text" in facets:
+        try:
+            base_text = base_data.decode("utf-8")
+            ours_text = ours_data.decode("utf-8")
+            theirs_text = theirs_data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MergeError(f"内容不是合法 UTF-8，无法自动合并：{exc}") from exc
+        result = merge_text(base_text, ours_text, theirs_text)
+        if not result.ok:
+            raise MergeConflict(result.conflicts)
+        return (result.text or "").encode("utf-8"), "text"
+
+    if "dataset" in facets:
+        facet = repo.registry.facet("dataset")
+        models = [facet.extract(data) for data in (base_data, ours_data, theirs_data)]
+        if any(m is None for m in models):
+            raise MergeConflict(
+                [
+                    {
+                        "kind": "dataset.base-missing",
+                        "message": "三版内容中至少一版无法解析为 dataset 语义模型（基线缺失或格式不合法），无法自动合并",
+                    }
+                ]
+            )
+        result = merge_dataset(*models)  # type: ignore[arg-type]
+        if not result.ok:
+            raise MergeConflict(result.conflicts)
+        return serialize_dataset(result.model), "dataset"
+
+    if "timeline" in facets:
+        facet = repo.registry.facet("timeline")
+        models = [facet.extract(data) for data in (base_data, ours_data, theirs_data)]
+        if any(m is None for m in models):
+            raise MergeConflict(
+                [
+                    {
+                        "kind": "timeline.base-missing",
+                        "message": "三版内容中至少一版无法解析为 timeline 语义模型（基线缺失或格式不合法），无法自动合并",
+                    }
+                ]
+            )
+        result = merge_timeline(*models)  # type: ignore[arg-type]
+        if not result.ok:
+            raise MergeConflict(result.conflicts)
+        return serialize_timeline(result.model), "timeline"
+
+    raise MergeError(
+        f"类型 {type_id} 的合并策略为 auto，但暂不支持该类型的语义合并，请手工合并后提交"
+    )
 
 
 def _adopt_theirs(

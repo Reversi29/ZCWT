@@ -4,7 +4,17 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
+
+
+@dataclass(frozen=True)
+class FacetMerge:
+    """facet 三路合并结果：ok=True 时 model 为合并后的语义模型。"""
+
+    ok: bool
+    model: Any = None
+    conflicts: tuple[dict[str, Any], ...] = ()
 
 
 @runtime_checkable

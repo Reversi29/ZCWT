@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
@@ -67,7 +68,41 @@ def main() -> None:
         except MergeConflict as exc:
             print("文本冲突：", [c["kind"] for c in exc.conflicts])
 
-        # 3. 审阅门禁：image 类型 merge=manual，需要已批准的审阅
+        # 3. dataset：两侧改不同行 → 行级三路合并
+        repo.commit_content("table", b"id,name\n1,a\n2,b\n", "dataset", "table base")
+        _git(repo.root, "checkout", "-q", "-b", "table-theirs")
+        repo.commit_content("table", b"id,name\n1,a\n2,B\n", "dataset", "table theirs")
+        _git(repo.root, "checkout", "-q", "-")
+        repo.commit_content("table", b"id,name\n1,a\n2,b\n3,c\n", "dataset", "table ours")
+        outcome = merge_asset(repo, "table", "table-theirs", "合并表格")
+        print(f"表格合并：strategy={outcome.strategy}  内容={repo.read_snapshot('table')!r}")
+
+        # 4. timeline：两侧改不同 clip → clip 级三路合并
+        timeline = {
+            "tracks": [
+                {"name": "V1", "clips": [{"id": "c1", "start": 0, "duration": 5, "source": "a.mov"}]},
+                {"name": "A1", "clips": [{"id": "a1", "start": 0, "duration": 10, "source": "a.wav"}]},
+            ]
+        }
+        repo.commit_content("cut", json.dumps(timeline).encode("utf-8"), "video", "cut base")
+        _git(repo.root, "checkout", "-q", "-b", "cut-theirs")
+        t_theirs = json.loads(json.dumps(timeline))
+        t_theirs["tracks"][1]["clips"][0]["duration"] = 12
+        repo.commit_content("cut", json.dumps(t_theirs).encode("utf-8"), "video", "cut theirs")
+        _git(repo.root, "checkout", "-q", "-")
+        t_ours = json.loads(json.dumps(timeline))
+        t_ours["tracks"][0]["clips"][0]["duration"] = 8
+        repo.commit_content("cut", json.dumps(t_ours).encode("utf-8"), "video", "cut ours")
+        outcome = merge_asset(repo, "cut", "cut-theirs", "合并时间线")
+        merged = json.loads(repo.read_snapshot("cut"))
+        tracks = {t["name"]: t for t in merged["tracks"]}
+        print(
+            f"时间线合并：strategy={outcome.strategy}  "
+            f"V1.c1.duration={tracks['V1']['clips'][0]['duration']}  "
+            f"A1.a1.duration={tracks['A1']['clips'][0]['duration']}"
+        )
+
+        # 5. 审阅门禁：image 类型 merge=manual，需要已批准的审阅
         repo.policy.add_member("alice", "bob", "contributor")
         repo.policy.add_member("alice", "carol", "maintainer")
         repo.commit_content("logo", b"PNG base", "image", "base")

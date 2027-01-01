@@ -14,7 +14,9 @@ from zcwt.core.merge import MergeConflict, MergeError, merge_asset
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewManager
 from zcwt.drivers.cylinder import CylinderKernel, cylinder_ir
+from zcwt.facets.dataset import merge_dataset, serialize_dataset
 from zcwt.facets.text import merge_text
+from zcwt.facets.timeline import merge_timeline, serialize_timeline
 from zcwt.ir.merge import merge_documents
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -200,6 +202,17 @@ def test_text_merge_conflict():
     conflict = result.conflicts[0]
     assert conflict["kind"] == "text.conflict" and conflict["line"] == 2
     assert conflict["base"] == "b\n" and conflict["ours"] == "B1\n" and conflict["theirs"] == "B2\n"
+
+
+def test_text_merge_adjacent_edit_and_insert():
+    base = "a\nb\n"
+    # 一侧改最后一行，另一侧在末尾追加：相邻不冲突
+    merged = merge_text(base, "a\nB\n", "a\nb\nc\n")
+    assert merged.ok and merged.text == "a\nB\nc\n"
+    merged2 = merge_text(base, "a\nb\nc\n", "a\nB\n")
+    assert merged2.ok and merged2.text == "a\nB\nc\n"
+    # 同一位置两侧各插入不同内容：仍是冲突
+    assert not merge_text("a\n", "a\nx\n", "a\ny\n").ok
 
 
 def test_text_merge_insert_delete():
@@ -429,3 +442,280 @@ def test_demo_merge_script_runs(workdir):
     assert result.returncode == 0, result.stderr
     assert "配方合并：strategy=ir" in result.stdout
     assert "审阅通过后合并：strategy=manual" in result.stdout
+
+
+# ---- dataset 三路合并 ----
+
+
+def _ds(text: str) -> dict:
+    from zcwt.facets.dataset import DatasetFacet
+
+    model = DatasetFacet().extract(text.encode("utf-8"))
+    assert model is not None
+    return model
+
+
+def test_dataset_merge_clean_rows():
+    base = _ds("id,name\n1,a\n2,b\n3,c\n")
+    ours = _ds("id,name\n1,a\n2,B\n3,c\n")
+    theirs = _ds("id,name\n1,a\n2,b\n3,c\n4,d\n")
+    result = merge_dataset(base, ours, theirs)
+    assert result.ok
+    assert result.model == {
+        "schema": ["id", "name"],
+        "rows": [["1", "a"], ["2", "B"], ["3", "c"], ["4", "d"]],
+    }
+    assert serialize_dataset(result.model) == b"id,name\n1,a\n2,B\n3,c\n4,d\n"
+
+
+def test_dataset_merge_row_conflict():
+    base = _ds("id,name\n1,a\n2,b\n")
+    ours = _ds("id,name\n1,a\n2,B1\n")
+    theirs = _ds("id,name\n1,a\n2,B2\n")
+    result = merge_dataset(base, ours, theirs)
+    assert not result.ok and result.model is None
+    conflict = result.conflicts[0]
+    assert conflict["kind"] == "row.conflict" and conflict["row"] == 2
+    assert conflict["base"] == [["2", "b"]] and conflict["ours"] == [["2", "B1"]]
+
+
+def test_dataset_merge_schema():
+    base = _ds("id,name\n1,a\n")
+    ours = _ds("id,name,age\n1,a,30\n")
+    theirs = _ds("id,name\n1,a\n")
+    result = merge_dataset(base, ours, theirs)
+    assert result.ok
+    assert result.model == {"schema": ["id", "name", "age"], "rows": [["1", "a", "30"]]}
+
+    # 两侧改成不同 schema → 冲突
+    other = _ds("id,title\n1,a\n")
+    conflict = merge_dataset(base, ours, other)
+    assert not conflict.ok and conflict.conflicts[0]["kind"] == "schema.conflict"
+
+    # 一侧改 schema、另一侧改行数据 → 冲突
+    rows_changed = _ds("id,name\n1,A\n")
+    mixed = merge_dataset(base, ours, rows_changed)
+    assert not mixed.ok and mixed.conflicts[0]["kind"] == "schema.conflict"
+    assert "schema" in mixed.conflicts[0]["reason"]
+
+
+def test_dataset_merge_invalid_and_roundtrip():
+    base = _ds("id,name\n1,a\n2,b\n")
+    ours = _ds("id,name\n1,a\n2,b\n")
+    # 人为构造列数不一致的模型
+    bad = {"schema": ["id", "name", "extra"], "rows": [["1", "a"], ["2", "b"]]}
+    result = merge_dataset(base, ours, bad)
+    assert not result.ok and result.conflicts[0]["kind"] == "dataset.invalid"
+
+    model = _ds("id,name\n1,a b\n2,\"x,y\"\n")
+    assert _ds(serialize_dataset(model).decode("utf-8")) == model
+
+
+def test_repo_merge_dataset_clean_and_conflict(repo):
+    repo.commit_content("table", b"id,name\n1,a\n2,b\n3,c\n", "dataset", "base")
+    _branch_theirs(repo)
+    repo.commit_content("table", b"id,name\n1,a\n2,B\n3,c\n", "dataset", "theirs")
+    _back(repo)
+    repo.commit_content("table", b"id,name\n1,a\n2,b\n3,c\n4,d\n", "dataset", "ours")
+    outcome = merge_asset(repo, "table", "theirs", "合并表格")
+    assert outcome.strategy == "dataset" and outcome.kind == "content"
+    assert repo.read_snapshot("table") == b"id,name\n1,a\n2,B\n3,c\n4,d\n"
+    assert repo.verify("table", "HEAD").ok
+
+    # 两侧改同一行 → 冲突且不提交
+    repo.commit_content("table", b"id,name\n1,a\n2,b\n", "dataset", "base2")
+    _branch_theirs(repo, "theirs2")
+    repo.commit_content("table", b"id,name\n1,a\n2,B2\n", "dataset", "theirs2")
+    _back(repo)
+    repo.commit_content("table", b"id,name\n1,a\n2,B1\n", "dataset", "ours2")
+    head_before = _head(repo)
+    with pytest.raises(MergeConflict) as excinfo:
+        merge_asset(repo, "table", "theirs2", "合并")
+    assert excinfo.value.conflicts[0]["kind"] == "row.conflict"
+    assert _head(repo) == head_before
+
+
+# ---- timeline 三路合并 ----
+
+
+def _tl(tracks: list) -> dict:
+    return {"tracks": tracks}
+
+
+TL_BASE = _tl(
+    [
+        {
+            "name": "V1",
+            "clips": [
+                {"id": "c1", "start": 0, "duration": 5, "source": "a.mov"},
+                {"id": "c2", "start": 5, "duration": 5, "source": "b.mov"},
+            ],
+        },
+        {"name": "A1", "clips": [{"id": "a1", "start": 0, "duration": 10, "source": "a.wav"}]},
+    ]
+)
+
+
+def _tl_copy() -> dict:
+    return json.loads(json.dumps(TL_BASE))
+
+
+def test_timeline_merge_clean():
+    ours = _tl_copy()
+    ours["tracks"][0]["clips"][0]["duration"] = 8  # 改 c1
+    theirs = _tl_copy()
+    theirs["tracks"][1]["clips"][0]["duration"] = 12  # 改 a1
+    theirs["tracks"][0]["clips"].append({"id": "c3", "start": 10, "duration": 2, "source": "c.mov"})
+    result = merge_timeline(TL_BASE, ours, theirs)
+    assert result.ok
+    tracks = {t["name"]: t for t in result.model["tracks"]}
+    assert [c["id"] for c in tracks["V1"]["clips"]] == ["c1", "c2", "c3"]
+    assert tracks["V1"]["clips"][0]["duration"] == 8
+    assert tracks["A1"]["clips"][0]["duration"] == 12
+    # 序列化后可被 facet 重新解析
+    from zcwt.facets.timeline import TimelineFacet
+
+    assert TimelineFacet().extract(serialize_timeline(result.model)) == result.model
+
+
+def test_timeline_merge_clip_conflicts():
+    ours = _tl_copy()
+    ours["tracks"][0]["clips"][0]["duration"] = 8
+    theirs = _tl_copy()
+    theirs["tracks"][0]["clips"][0]["duration"] = 9
+    result = merge_timeline(TL_BASE, ours, theirs)
+    assert not result.ok
+    assert result.conflicts[0]["kind"] == "clip.conflict"
+    assert result.conflicts[0]["clip"] == "c1" and result.conflicts[0]["field"] == "duration"
+
+    # 两侧新增同一 clip id 且内容不同
+    ours2 = _tl_copy()
+    ours2["tracks"][0]["clips"].append({"id": "c9", "start": 10, "duration": 1, "source": "x.mov"})
+    theirs2 = _tl_copy()
+    theirs2["tracks"][0]["clips"].append({"id": "c9", "start": 10, "duration": 2, "source": "y.mov"})
+    result2 = merge_timeline(TL_BASE, ours2, theirs2)
+    assert not result2.ok and result2.conflicts[0]["kind"] == "clip.add-add"
+
+
+def test_timeline_merge_delete_and_move():
+    # ours 删除 c2，theirs 未动 c2 但改了 a1 → c2 被删
+    ours = _tl_copy()
+    ours["tracks"][0]["clips"] = [c for c in ours["tracks"][0]["clips"] if c["id"] != "c2"]
+    theirs = _tl_copy()
+    theirs["tracks"][1]["clips"][0]["duration"] = 12
+    result = merge_timeline(TL_BASE, ours, theirs)
+    assert result.ok
+    tracks = {t["name"]: t for t in result.model["tracks"]}
+    assert [c["id"] for c in tracks["V1"]["clips"]] == ["c1"]
+    assert tracks["A1"]["clips"][0]["duration"] == 12
+
+    # ours 删除 c2，theirs 改了 c2 → modify-delete 冲突
+    theirs2 = _tl_copy()
+    theirs2["tracks"][0]["clips"][1]["duration"] = 7
+    conflict = merge_timeline(TL_BASE, ours, theirs2)
+    assert not conflict.ok and conflict.conflicts[0]["kind"] == "clip.modify-delete"
+    assert conflict.conflicts[0]["deleted_by"] == "ours"
+
+    # ours 把 c2 移到 A1，theirs 改 a1 → 合并后 c2 在 A1
+    moved = _tl_copy()
+    c2 = moved["tracks"][0]["clips"].pop()
+    moved["tracks"][1]["clips"].append(c2)
+    result2 = merge_timeline(TL_BASE, moved, theirs)
+    assert result2.ok
+    tracks2 = {t["name"]: t for t in result2.model["tracks"]}
+    assert [c["id"] for c in tracks2["V1"]["clips"]] == ["c1"]
+    assert [c["id"] for c in tracks2["A1"]["clips"]] == ["a1", "c2"]
+
+
+def test_timeline_merge_tracks_and_doc():
+    # ours 删除整条 A1（theirs 未改 A1）→ 轨道被删
+    ours = _tl_copy()
+    ours["tracks"] = [t for t in ours["tracks"] if t["name"] != "A1"]
+    theirs = _tl_copy()
+    theirs["tracks"][0]["clips"][0]["duration"] = 8
+    result = merge_timeline(TL_BASE, ours, theirs)
+    assert result.ok
+    assert [t["name"] for t in result.model["tracks"]] == ["V1"]
+    assert result.model["tracks"][0]["clips"][0]["duration"] == 8
+
+    # ours 删 A1，theirs 改了 A1 里的 clip → track.modify-delete
+    theirs2 = _tl_copy()
+    theirs2["tracks"][1]["clips"][0]["duration"] = 12
+    conflict = merge_timeline(TL_BASE, ours, theirs2)
+    assert not conflict.ok
+    kinds = {c["kind"] for c in conflict.conflicts}
+    assert {"track.modify-delete", "clip.modify-delete"} <= kinds
+
+    # ours 删 A1，theirs 往 A1 加 clip → 轨道缺失 timeline.invalid
+    theirs3 = _tl_copy()
+    theirs3["tracks"][1]["clips"].append({"id": "a2", "start": 10, "duration": 3, "source": "b.wav"})
+    invalid = merge_timeline(TL_BASE, ours, theirs3)
+    assert not invalid.ok
+    assert "timeline.invalid" in {c["kind"] for c in invalid.conflicts}
+
+    # 文档级键冲突
+    b = {**TL_BASE, "fps": 24}
+    o = {**TL_BASE, "fps": 25}
+    t = {**TL_BASE, "fps": 30}
+    doc_conflict = merge_timeline(b, o, t)
+    assert not doc_conflict.ok and doc_conflict.conflicts[0]["kind"] == "timeline.conflict"
+
+    # 两侧都加轨道 → 都保留
+    o2 = _tl_copy()
+    o2["tracks"].append({"name": "V2", "clips": []})
+    t2 = _tl_copy()
+    t2["tracks"].append({"name": "A2", "clips": []})
+    both = merge_timeline(TL_BASE, o2, t2)
+    assert both.ok
+    assert [t["name"] for t in both.model["tracks"]] == ["V1", "A1", "V2", "A2"]
+
+
+def test_repo_merge_timeline_clean_and_conflict(repo):
+    base = json.dumps(TL_BASE).encode("utf-8")
+    ours = _tl_copy()
+    ours["tracks"][0]["clips"][0]["duration"] = 8
+    theirs = _tl_copy()
+    theirs["tracks"][1]["clips"][0]["duration"] = 12
+
+    repo.commit_content("cut", base, "video", "base")
+    _branch_theirs(repo)
+    repo.commit_content("cut", json.dumps(theirs).encode("utf-8"), "video", "theirs")
+    _back(repo)
+    repo.commit_content("cut", json.dumps(ours).encode("utf-8"), "video", "ours")
+    outcome = merge_asset(repo, "cut", "theirs", "合并时间线")
+    assert outcome.strategy == "timeline"
+    merged = json.loads(repo.read_snapshot("cut"))
+    tracks = {t["name"]: t for t in merged["tracks"]}
+    assert tracks["V1"]["clips"][0]["duration"] == 8
+    assert tracks["A1"]["clips"][0]["duration"] == 12
+    assert repo.verify("cut", "HEAD").ok
+
+    # 冲突：两侧改同一个 clip
+    repo.commit_content("cut", base, "video", "base2")
+    _branch_theirs(repo, "theirs2")
+    t2 = _tl_copy()
+    t2["tracks"][0]["clips"][0]["duration"] = 9
+    repo.commit_content("cut", json.dumps(t2).encode("utf-8"), "video", "theirs2")
+    _back(repo)
+    o2 = _tl_copy()
+    o2["tracks"][0]["clips"][0]["duration"] = 8
+    repo.commit_content("cut", json.dumps(o2).encode("utf-8"), "video", "ours2")
+    head_before = _head(repo)
+    with pytest.raises(MergeConflict) as excinfo:
+        merge_asset(repo, "cut", "theirs2", "合并")
+    assert excinfo.value.conflicts[0]["kind"] == "clip.conflict"
+    assert _head(repo) == head_before
+
+
+def test_repo_merge_auto_base_missing(repo):
+    # 资产在两分支各自新增、没有共同基线 → 无法三路合并
+    repo.commit_content("doc", b"seed", "text", "seed")  # 让主分支先存在
+    _branch_theirs(repo)
+    repo.commit_content("cut", json.dumps(TL_BASE).encode("utf-8"), "video", "theirs 新增")
+    _back(repo)
+    theirs_copy = _tl_copy()
+    theirs_copy["tracks"][0]["clips"][0]["duration"] = 1
+    repo.commit_content("cut", json.dumps(theirs_copy).encode("utf-8"), "video", "ours 新增")
+    with pytest.raises(MergeConflict) as excinfo:
+        merge_asset(repo, "cut", "theirs", "合并")
+    assert excinfo.value.conflicts[0]["kind"] == "timeline.base-missing"
