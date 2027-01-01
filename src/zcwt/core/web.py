@@ -16,7 +16,10 @@
     GET /api/assets/<id>/log[?limit=20]      该资产的提交历史
     GET /api/assets/<id>/diff[?from=&to=]    语义 diff；from 缺省为上一个改动该资产的提交
     GET /api/assets/<id>/verify[?rev=HEAD]   校验：内容资产流式校验快照，配方资产重放配方
-    GET /api/assets/<id>/content[?rev=HEAD]  流式下载快照内容（先整份校验，再逐块写出）
+    GET /api/assets/<id>/content[?rev=HEAD]  流式下载快照内容（先整份校验，再逐块写出）；
+                                             ?inline=1 时按魔数识别 MIME（图片 / 音频 / 视频）以内联方式返回
+    GET /api/assets/<id>/preview[?rev=&max=] 预览：文本类内容返回前 max 字节文本（缺省 64 KiB，最多 1 MiB），
+                                             其余返回 preview 提示（image / audio / video / none）
     GET /api/locks                           锁表（配置协调服务后读服务端；不可达时降级并带 error）
     GET /api/locks/<asset>                   单个资产的锁（未锁 404）
     GET /api/reviews[?status=…]              审阅表（同上）
@@ -79,10 +82,31 @@ from zcwt.core.users import USERS_ENV, UserStore, UserStoreError
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
-API_VERSION = "0.2"
+API_VERSION = "0.3"
 DEFAULT_PORT = 8788
 WRITE_TOKEN_ENV = "ZCWT_WEB_WRITE_TOKEN"
 MAX_UPLOAD_BYTES = 64 << 20  # 内容上传请求体默认上限（64 MiB）
+_PREVIEW_DEFAULT_BYTES = 65536  # /preview 文本默认最多返回 64 KiB
+_PREVIEW_MAX_BYTES = 1 << 20  # /preview 文本上限 1 MiB
+# 允许以内联方式返回（浏览器直接渲染）的 MIME；其余一律按附件下载
+_INLINE_MIMES = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+        "image/svg+xml",
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/wav",
+        "audio/flac",
+        "audio/mp4",
+        "video/mp4",
+        "video/webm",
+    }
+)
+_SVG_HEAD_RE = re.compile(rb"^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*<svg[\s>]", re.DOTALL)
 _WRITE_ACTIONS = ("commit", "lock", "unlock.any", "review.open", "review.comment", "review.decide")
 _REVIEW_STATUSES = ("open", "approved", "rejected")
 _REVIEW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -151,6 +175,17 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .form label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
 .form label[hidden]{display:none}
 .writes{border-top:1px dashed var(--border);margin-top:10px;padding-top:2px}
+.preview{border:1px solid var(--border);border-radius:6px;padding:10px;background:var(--bg);margin:10px 0}
+.preview img{display:block;max-width:100%;max-height:360px;margin:0 auto;border-radius:4px;background:repeating-conic-gradient(var(--border) 0% 25%,transparent 0% 50%) 50% / 16px 16px}
+.preview audio,.preview video{display:block;width:100%;max-width:560px;margin:0 auto}
+.preview pre{max-height:300px;margin:0}
+.preview .caption{font-size:12px;color:var(--muted);margin-top:6px}
+.model-svg{display:block;max-width:100%;height:auto;margin:0 auto}
+.model-svg .body{fill:rgba(47,111,235,.10);stroke:var(--accent);stroke-width:1.5}
+.model-svg .top{fill:rgba(47,111,235,.22);stroke:var(--accent);stroke-width:1.5}
+.model-svg .hidden{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
+.model-svg .dim{fill:none;stroke:var(--muted);stroke-width:1}
+.model-svg text{fill:var(--text);font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 </style>
 </head>
 <body>
@@ -217,6 +252,7 @@ let currentAsset = null;
 let currentReview = null;
 let userMode = false;   // 服务端启用了每用户登录令牌（/api/auth 的 user_tokens）
 let me = null;          // /api/me 的当前身份
+let previewUrl = null;  // 当前预览的 object URL（切换资产时释放）
 
 const $ = (id) => document.getElementById(id);
 
@@ -426,6 +462,7 @@ function assetPath(id, action) {
 
 async function selectAsset(id) {
   currentAsset = id;
+  releasePreview();
   document.querySelectorAll("button.asset").forEach((b) => b.classList.toggle("active", b.dataset.id === id));
   const box = $("detail");
   box.replaceChildren(el("p", { class: "muted" }, "加载中…"));
@@ -468,17 +505,161 @@ function renderDetail(detail) {
     el("div", { class: "actions" },
       el("button", { onclick: () => fillSubmit(detail) }, "在左侧提交新版本")),
     wout);
+  const pbox = el("div", { class: "preview", id: "preview" }, el("p", { class: "muted" }, "加载预览…"));
   box.replaceChildren(
     el("h2", {}, detail.id + "  ", el("span", { class: "badge" }, kindLabel)),
     el("div", { class: "kvs" },
       kv("oid", detail.pointer.oid || ""),
       kv("size", String(detail.pointer.size)),
       kv("version", detail.pointer.version || "")),
+    pbox,
     actions,
     out,
     writes,
     el("h3", {}, detail.kind === "recipe" ? "配方" : "元数据"),
     el("pre", {}, JSON.stringify(detail.kind === "recipe" ? detail.recipe : detail.meta, null, 2)));
+  loadPreview(detail, pbox);
+}
+
+// ---- 预览：文本、图片 / 音频 / 视频（内联内容）、配方模型（圆柱 SVG） ----
+
+function releasePreview() {
+  if (previewUrl) {
+    URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+  }
+}
+
+async function fetchPreviewBlob(asset) {
+  const resp = await fetch(assetPath(asset, "content") + "?inline=1", { headers: authHeaders(false), cache: "no-store" });
+  if (resp.status === 401) { showSettings(); throw new Error("需要访问令牌（401）"); }
+  if (!resp.ok) {
+    let message = "加载预览失败：HTTP " + resp.status;
+    try { const data = await resp.json(); message = data.message || data.error || message; } catch (err) { /* 非 JSON */ }
+    throw new Error(message);
+  }
+  return resp.blob();
+}
+
+async function loadPreview(detail, box) {
+  try {
+    if (detail.kind === "recipe") {
+      const model = cylinderParams(detail.recipe);
+      if (model) { box.replaceChildren(renderCylinder(model)); return; }
+      box.replaceChildren(el("p", { class: "muted" }, "该配方暂无内嵌预览（目前只支持单圆柱：sketch.circle + feature.extrude）。"));
+      return;
+    }
+    const p = await api(assetPath(detail.id, "preview"));
+    if (currentAsset !== detail.id) return;
+    if (p.preview === "text") {
+      const text = p.text || "";
+      const kids = [el("pre", {}, text.length ? text : "（空内容）")];
+      if (p.truncated) {
+        kids.push(el("div", { class: "caption" }, "只显示前 " + p.limit + " 字节（共 " + p.size + " 字节）；完整内容请下载。"));
+      } else {
+        kids.push(el("div", { class: "caption" }, "文本预览 · " + p.size + " 字节 · 类型 " + (p.type || "?")));
+      }
+      box.replaceChildren(...kids);
+      return;
+    }
+    if (p.preview === "image" || p.preview === "audio" || p.preview === "video") {
+      const blob = await fetchPreviewBlob(detail.id);
+      if (currentAsset !== detail.id) return;
+      releasePreview();
+      previewUrl = URL.createObjectURL(blob);
+      // 注意标签名：图片是 img，不是 image（createElement("image") 得到的是未知元素）
+      const tag = p.preview === "image" ? "img" : p.preview;
+      const media = el(tag, {
+        src: previewUrl,
+        alt: detail.id,
+        controls: tag === "img" ? undefined : "",
+        preload: tag === "img" ? undefined : "metadata",
+      });
+      media.addEventListener("error", () => {
+        if (currentAsset !== detail.id) return;
+        box.replaceChildren(el("p", { class: "muted" }, "浏览器无法解码该内容（识别为 " + (blob.type || "未知格式") + "）；可下载后查看。"));
+      });
+      box.replaceChildren(media, el("div", { class: "caption" }, (blob.type || "application/octet-stream") + " · " + p.size + " 字节 · 类型 " + (p.type || "?")));
+      return;
+    }
+    box.replaceChildren(el("p", { class: "muted" }, "暂无内嵌预览（" + (p.type || detail.kind) + "，" + p.size + " 字节）；可下载后查看。"));
+  } catch (err) {
+    box.replaceChildren(el("p", { class: "err" }, err.message || String(err)));
+  }
+}
+
+function cylinderParams(recipe) {
+  // 只识别标准圆柱配方：两个节点 sketch.circle + feature.extrude，输出为拉伸节点
+  if (!recipe || !Array.isArray(recipe.nodes) || recipe.nodes.length !== 2) return null;
+  const circle = recipe.nodes.find((n) => n && n.op === "sketch.circle");
+  const extrude = recipe.nodes.find((n) => n && n.op === "feature.extrude");
+  if (!circle || !extrude || recipe.output !== extrude.id) return null;
+  if (!Array.isArray(extrude.inputs) || !extrude.inputs.includes(circle.id)) return null;
+  const r = Number(circle.params && circle.params.radius);
+  const h = Number(extrude.params && extrude.params.depth);
+  if (!Number.isFinite(r) || !Number.isFinite(h) || r <= 0 || h <= 0) return null;
+  return { r, h, units: (recipe.asset && recipe.asset.units) || "" };
+}
+
+function svgEl(tag, attrs, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+  for (const child of children) node.append(child);
+  return node;
+}
+
+function renderCylinder(model) {
+  // 等轴测投影：底圆 (r cos t, r sin t, 0)，顶圆在 z = h；只画可见轮廓 + 高度 / 半径标注。
+  // 先按模型尺寸算世界坐标，再整体缩放到像素坐标（SVG 内文字保持 12px）。
+  const { r, h, units } = model;
+  const rx0 = r * Math.cos(Math.PI / 6) * Math.SQRT2;  // 椭圆长半轴 ≈ 1.2247 r
+  const ry0 = r * Math.sin(Math.PI / 6) * Math.SQRT2;  // 短半轴 ≈ 0.7071 r
+  const padL = 90, padR = 18, padT = 26, padB = 14;    // 像素
+  const w0 = 2 * rx0, h0 = h + 2 * ry0;
+  const k = Math.min(340 / (w0 + padL + padR), 300 / (h0 + padT + padB));  // 世界单位 → 像素
+  const rx = rx0 * k, ry = ry0 * k, H = h * k;
+  const width = Math.round(w0 * k + padL + padR);
+  const height = Math.round(h0 * k + padT + padB);
+  const cx = padL + rx;          // 轴线 x
+  const cyTop = padT + ry;       // 顶面圆心 y
+  const cyBase = cyTop + H;      // 底面圆心 y
+  const f = (v) => String(Math.round(v * 10) / 10);
+  const unit = units ? " " + units : "";
+  const svg = svgEl("svg", {
+    class: "model-svg",
+    viewBox: "0 0 " + width + " " + height,
+    width,
+    height,
+    role: "img",
+    "aria-label": "圆柱预览 r=" + f(r) + " h=" + f(h),
+  });
+  svg.append(svgEl("title", {}, "圆柱 r=" + f(r) + unit + " h=" + f(h) + unit));
+  // 被遮挡的底面后半弧
+  svg.append(svgEl("path", {
+    class: "hidden",
+    d: "M " + f(cx - rx) + " " + f(cyBase) + " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx + rx) + " " + f(cyBase),
+  }));
+  // 柱身：左轮廓 + 底面可见前半弧 + 右轮廓
+  svg.append(svgEl("path", {
+    class: "body",
+    d: "M " + f(cx - rx) + " " + f(cyTop) + " L " + f(cx - rx) + " " + f(cyBase) +
+       " A " + f(rx) + " " + f(ry) + " 0 0 0 " + f(cx + rx) + " " + f(cyBase) + " L " + f(cx + rx) + " " + f(cyTop) + " Z",
+  }));
+  svg.append(svgEl("ellipse", { class: "top", cx: f(cx), cy: f(cyTop), rx: f(rx), ry: f(ry) }));
+  // 高度标注：左侧尺寸线
+  const dx = cx - rx - 20;
+  svg.append(svgEl("path", {
+    class: "dim",
+    d: "M " + f(dx) + " " + f(cyTop) + " L " + f(dx) + " " + f(cyBase) +
+       " M " + f(dx - 5) + " " + f(cyTop) + " L " + f(dx + 5) + " " + f(cyTop) +
+       " M " + f(dx - 5) + " " + f(cyBase) + " L " + f(dx + 5) + " " + f(cyBase),
+  }));
+  svg.append(svgEl("text", { x: f(dx - 6), y: f(cyTop + H / 2), "text-anchor": "end", "dominant-baseline": "middle" }, "h = " + f(h) + unit));
+  // 半径标注：顶面圆心到椭圆右端
+  svg.append(svgEl("path", { class: "dim", d: "M " + f(cx) + " " + f(cyTop) + " L " + f(cx + rx) + " " + f(cyTop) }));
+  svg.append(svgEl("text", { x: f(cx + rx / 2), y: f(cyTop - ry - 7), "text-anchor": "middle" }, "r = " + f(r) + unit));
+  return el("div", { class: "preview-model" }, svg,
+    el("div", { class: "caption" }, "配方模型预览（圆柱）：r = " + f(r) + "，h = " + f(h) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图"));
 }
 
 async function runLog(detail, out) {
@@ -833,6 +1014,51 @@ def _load_users(root: Path, users: str | Path | UserStore | None) -> UserStore |
     if store.error:
         raise UserStoreError(store.error)
     return store
+
+
+def _sniff_mime(head: bytes) -> str | None:
+    """按魔数识别常见图片 / 音频 / 视频格式（只看开头字节）；识别不了返回 None。"""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF":
+        if head[8:12] == b"WEBP":
+            return "image/webp"
+        if head[8:12] == b"WAVE":
+            return "audio/wav"
+    if head.startswith(b"BM") and len(head) >= 26 and head[6:10] == b"\x00\x00\x00\x00":
+        return "image/bmp"
+    if head.startswith(b"OggS"):
+        return "audio/ogg"
+    if head.startswith(b"fLaC"):
+        return "audio/flac"
+    if head.startswith(b"ID3") or (head[:1] == b"\xff" and len(head) > 1 and (head[1] & 0xE0) == 0xE0):
+        return "audio/mpeg"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "audio/mp4" if head[8:12] in (b"M4A ", b"M4B ", b"M4P ") else "video/mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    if _SVG_HEAD_RE.match(head[:1024]):
+        return "image/svg+xml"
+    return None
+
+
+def _preview_mode(repo: Repo, kind: str, type_id: str | None) -> str:
+    """预览方式：text（文本类内容）/ image / audio / video / none。"""
+    if kind != "content" or not type_id:
+        return "none"
+    try:
+        facets = repo.registry.effective_facets(type_id)
+    except RegistryError:
+        return "none"
+    if "text" in facets or "dataset" in facets:
+        return "text"
+    if type_id in ("image", "audio", "video"):
+        return type_id
+    return "none"
 
 
 class _WebHandler(BaseHTTPRequestHandler):
@@ -1303,7 +1529,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._detail(asset, head_only)
             return
         action = parts[1]
-        if len(parts) > 2 or action not in ("log", "diff", "verify", "content", "recipe", "merge"):
+        if len(parts) > 2 or action not in ("log", "diff", "verify", "content", "recipe", "merge", "preview"):
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
             return
         if action == "content":
@@ -1331,6 +1557,8 @@ class _WebHandler(BaseHTTPRequestHandler):
                 self._log(asset, head_only)
             elif action == "diff":
                 self._diff(asset, head_only)
+            elif action == "preview":
+                self._preview(asset, head_only)
             else:
                 self._verify(asset, head_only)
 
@@ -1475,6 +1703,7 @@ class _WebHandler(BaseHTTPRequestHandler):
     def _content(self, asset: str, head_only: bool) -> None:
         repo = self.state.repo
         rev = self._rev()
+        inline = (self._query().get("inline") or [""])[0].strip().lower() in ("1", "true", "yes")
         if not self._require_rev(repo, rev, head_only):
             return
         try:
@@ -1500,12 +1729,28 @@ class _WebHandler(BaseHTTPRequestHandler):
             except CorruptBlobError as exc:
                 self._error(500, "corrupt_blob", str(exc), head_only=head_only)
                 return
+            # 内联预览：只对按魔数识别出的图片 / 音频 / 视频放行，其余仍按附件下载
+            content_type = "application/octet-stream"
+            disposition = f'attachment; filename="{asset}"'
+            if inline:
+                try:
+                    with path.open("rb") as fh:
+                        mime = _sniff_mime(fh.read(1024))
+                except OSError as exc:
+                    self._error(500, "io_error", str(exc), head_only=head_only)
+                    return
+                if mime in _INLINE_MIMES:
+                    content_type = mime
+                    disposition = f'inline; filename="{asset}"'
             self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition", f'attachment; filename="{asset}"')
+            self.send_header("Content-Disposition", disposition)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-ZCWT-Oid", oid)
+            if content_type != "application/octet-stream":
+                # 直接打开内联内容（如 SVG）时禁止脚本与外部加载
+                self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             self.end_headers()
             if head_only:
                 return
@@ -1519,6 +1764,61 @@ class _WebHandler(BaseHTTPRequestHandler):
                     except (BrokenPipeError, ConnectionResetError):
                         self.close_connection = True
                         break
+
+    def _preview(self, asset: str, head_only: bool) -> None:
+        repo = self.state.repo
+        rev = self._rev()
+        if not self._require_rev(repo, rev, head_only):
+            return
+        limit = _PREVIEW_DEFAULT_BYTES
+        values = self._query().get("max")
+        if values:
+            try:
+                limit = int(values[0])
+            except ValueError:
+                limit = 0
+            if limit < 1 or limit > _PREVIEW_MAX_BYTES:
+                self._error(
+                    400,
+                    "invalid_request",
+                    f"max 需为 1..{_PREVIEW_MAX_BYTES} 的整数",
+                    head_only=head_only,
+                )
+                return
+        try:
+            kind = repo.kind(asset, rev)
+            pointer = repo.read_pointer(asset, rev)
+            meta = repo.read_meta(asset, rev) if kind == "content" else None
+        except RepoError as exc:
+            self._repo_error(exc, head_only)
+            return
+        type_id = (meta or {}).get("type") if kind == "content" else None
+        mode = _preview_mode(repo, kind, type_id)
+        payload: dict[str, Any] = {
+            "asset": asset,
+            "rev": rev,
+            "kind": kind,
+            "type": type_id,
+            "size": int(pointer.get("size") or 0),
+            "preview": mode,
+            "limit": limit,
+            "text": None,
+            "truncated": False,
+        }
+        if mode == "text":
+            oid = (pointer.get("oid") or "").removeprefix("sha256:")
+            try:
+                data, total = repo.cas.read_prefix(oid, limit)
+            except FileNotFoundError as exc:
+                self._error(404, "blob_not_found", str(exc), head_only=head_only)
+                return
+            except CorruptBlobError as exc:
+                self._error(500, "corrupt_blob", str(exc), head_only=head_only)
+                return
+            payload["text"] = data.decode("utf-8", errors="replace")
+            payload["truncated"] = total > len(data)
+            payload["size"] = total
+        self._json(200, payload, head_only=head_only)
 
     def _locks(self, method: str, path: str, head_only: bool) -> None:
         rest = path[len("/api/locks") :]

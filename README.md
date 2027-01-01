@@ -49,6 +49,8 @@ python3 -m zcwt.cli -C <repo> serve [--port 8788] [--token s3cret] [--write-toke
 curl -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/me   # 身份 / 角色 / 权限
 curl -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/assets  # 资产列表
 curl -O -J -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/assets/<id>/content  # 流式下载快照
+curl -H "Authorization: Bearer <alice的个人令牌>" "http://127.0.0.1:8788/api/assets/paper-001/preview?max=4096"  # 预览：文本前 N 字节；图片 / 音视频返回 preview 提示
+curl -OJ -H "Authorization: Bearer <alice的个人令牌>" "http://127.0.0.1:8788/api/assets/<id>/content?inline=1"   # 内联：图片 / 音频 / 视频按魔数识别 MIME，浏览器可直接显示
 # 写操作：每用户令牌直接代表令牌主人（带别人的 X-ZCWT-Actor 会被 403 actor_mismatch）；共享令牌才用 X-ZCWT-Actor
 curl -X PUT -H "Authorization: Bearer <alice的个人令牌>" \
      -d '{"reason":"编辑中"}' http://127.0.0.1:8788/api/locks/<id>        # 加锁（持有人 = alice）

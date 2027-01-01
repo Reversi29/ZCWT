@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""仓库服务演示：读（JSON API、单页网页、日志 / diff / 校验 / 下载、锁与审阅）与
+"""仓库服务演示：读（JSON API、单页网页、日志 / diff / 校验 / 下载 / 预览、锁与审阅）与
 写（每用户登录令牌绑定操作者、RBAC、加锁 / 解锁、提交内容与配方、发起审阅、评论、结论、合并）。"""
 
 from __future__ import annotations
@@ -9,10 +9,12 @@ from __future__ import annotations
 import http.client
 import json
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import urllib.request
+import zlib
 from pathlib import Path
 from urllib.parse import quote
 
@@ -70,6 +72,34 @@ def _last_author(root) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else "?"
 
 
+def _png(width: int, height: int) -> bytes:
+    """纯 Python 生成一张纯色 RGB PNG（演示图片预览用，不依赖图像库）。"""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + bytes((47, 111, 235)) * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _head(server, path: str, token: str | None = None) -> tuple[int, dict[str, str]]:
+    """HEAD 请求：返回 (状态码, 响应头小写字典)。"""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    try:
+        conn.request("HEAD", path, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        conn.close()
+
+
 def main() -> None:
     base = Path(tempfile.mkdtemp(prefix="zcwt-demo-web-"))
     try:
@@ -95,6 +125,7 @@ def main() -> None:
         native.write_text(json.dumps({"radius": 12, "height": 20}), encoding="utf-8")
         repo.commit_asset("cyl-001", driver.extract(str(native)), kernel, "feat: 半径 10 → 12")
         repo.commit_content("paper-001", "# 标题\n\n正文。\n".encode("utf-8"), "text", "feat: 论文初稿")
+        repo.commit_content("img-001", _png(8, 8), "image", "feat: 示意图")
 
         # 在 topic 分支上改论文并新增一个资产，在 master 上改同一篇论文的另一处，稍后经 API 三路合并
         _git(repo.root, "checkout", "-b", "topic")
@@ -139,6 +170,22 @@ def main() -> None:
 
             status, content = _get(server.url + "/api/assets/paper-001/content", token=READ_TOKEN, raw=True)
             print("下载 paper-001：", content.decode("utf-8").replace("\n", "⏎"))
+
+            # 预览：文本取前 max 字节（截断标注），图片给出 preview 提示，内联下载按魔数识别 MIME
+            status, preview = _get(server.url + "/api/assets/paper-001/preview?max=5", token=READ_TOKEN)
+            print(f"预览 paper-001（max=5）：preview={preview['preview']}  size={preview['size']}  "
+                  f"truncated={preview['truncated']}  text={preview['text']!r}")
+            status, preview = _get(server.url + "/api/assets/img-001/preview", token=READ_TOKEN)
+            print(f"预览 img-001：preview={preview['preview']}  type={preview['type']}  size={preview['size']}  "
+                  f"text={preview['text']}")
+            status, preview = _get(server.url + "/api/assets/cyl-001/preview", token=READ_TOKEN)
+            print(f"预览 cyl-001：kind={preview['kind']}  preview={preview['preview']}  size={preview['size']}")
+            status, headers = _head(server, "/api/assets/img-001/content?inline=1", token=READ_TOKEN)
+            print(f"内联 img-001：HTTP {status}  Content-Type={headers.get('content-type')}  "
+                  f"Disposition={headers.get('content-disposition')}  CSP={headers.get('content-security-policy')}")
+            status, headers = _head(server, "/api/assets/paper-001/content?inline=1", token=READ_TOKEN)
+            print(f"内联 paper-001：HTTP {status}  Content-Type={headers.get('content-type')}  "
+                  f"Disposition={headers.get('content-disposition')}（文本不内联）")
 
             status, types = _get(server.url + "/api/types", token=READ_TOKEN)
             print("类型：", [f"{t['id']}({t['mode']}/{t['merge']})" for t in types["types"]])

@@ -205,6 +205,45 @@ def test_verify_blob_digest_mismatch(workdir):
         cas.verify_blob(ref.oid)
 
 
+# ---- read_prefix ----
+
+
+def test_read_prefix_full_and_partial(workdir):
+    cas = CasStore(workdir)
+    data = _data(100_000, seed=7)
+    ref = cas.put_bytes(data)
+    head, total = cas.read_prefix(ref.oid, len(data) + 10)
+    assert head == data and total == len(data)
+    head, total = cas.read_prefix(ref.oid, 100)
+    assert head == data[:100] and total == len(data)
+    head, total = cas.read_prefix(ref.oid, 0)
+    assert head == b"" and total == len(data)
+
+
+def test_read_prefix_verifies_whole_blob(workdir):
+    cas = CasStore(workdir)
+    ref = cas.put_bytes(_data(60_000, seed=4))
+    path = workdir / "blobs" / ref.oid[:2] / f"{ref.oid}.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert len(manifest["chunks"]) >= 2
+    manifest["chunks"][0], manifest["chunks"][1] = manifest["chunks"][1], manifest["chunks"][0]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    # 只要前 10 字节，也要发现整份摘要与 oid 不符
+    with pytest.raises(CorruptBlobError):
+        cas.read_prefix(ref.oid, 10)
+
+
+def test_read_prefix_missing_blob_or_chunk(workdir):
+    cas = CasStore(workdir)
+    with pytest.raises(FileNotFoundError):
+        cas.read_prefix("0" * 64, 10)
+    ref = cas.put_bytes(_data(60_000, seed=4))
+    h = cas.manifest(ref.oid)["chunks"][0]
+    (workdir / "chunks" / h[:2] / h).unlink()
+    with pytest.raises(CorruptBlobError, match="缺少块"):
+        cas.read_prefix(ref.oid, 10)
+
+
 # ---- get_to_file ----
 
 

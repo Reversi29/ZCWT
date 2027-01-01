@@ -233,6 +233,35 @@ class CasStore:
             raise CorruptBlobError(f"blob {oid} 校验失败")
         return actual
 
+    def read_prefix(self, oid: str, limit: int) -> tuple[bytes, int]:
+        """读取 blob 的前 limit 字节（供预览），同时完整校验 blob。
+
+        逐块校验块哈希并边读边算整体 sha256，只保留前 limit 字节（内存最多占「一块 + limit」）。
+        返回 (前缀字节, 总大小)。清单不存在抛 FileNotFoundError；块缺失 / 损坏、大小或整体摘要不符抛 CorruptBlobError。
+        """
+        manifest_path = self._blob_path(oid)
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"blob 不存在：{oid}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        limit = max(0, int(limit))
+        digest = hashlib.sha256()
+        total = 0
+        head = bytearray()
+        for h in manifest["chunks"]:
+            chunk_path = self._chunk_path(h)
+            if not chunk_path.is_file():
+                raise CorruptBlobError(f"缺少块 {h}（blob {oid}）")
+            data = chunk_path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != h:
+                raise CorruptBlobError(f"块 {h} 校验失败（blob {oid}）")
+            digest.update(data)
+            total += len(data)
+            if len(head) < limit:
+                head.extend(data[: limit - len(head)])
+        if total != manifest.get("size", total) or digest.hexdigest() != oid:
+            raise CorruptBlobError(f"blob {oid} 校验失败")
+        return bytes(head), total
+
     def get_to_file(self, oid: str, path: str | Path) -> int:
         """流式还原 blob 到文件：逐块写入临时文件并边写边算整体 sha256，校验通过后原子替换。
 

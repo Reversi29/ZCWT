@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""仓库服务测试：JSON API（读 + 写）、单页网页、内容流式下载与校验、
+"""仓库服务测试：JSON API（读 + 写）、单页网页、内容流式下载与校验、预览（内联 MIME / 文本预览）、
 锁 / 审阅（本地与协调服务、不可达降级）、token 与写令牌鉴权、每用户登录（令牌绑定操作者）、
 RBAC、方法约束、空仓库与 CLI serve。"""
 
@@ -130,6 +130,8 @@ def test_page_served(web):
     assert "set-write-token" in html and "X-ZCWT-Actor" in html
     # 每用户登录界面与接口
     assert "login-token" in html and "/api/auth" in html and "/api/me" in html and "logout-btn" in html
+    # 预览：文本预览接口、内联内容与模型 SVG
+    assert 'assetPath(detail.id, "preview")' in html and "inline=1" in html and "renderCylinder" in html
 
     status, body, headers = _raw(web, "HEAD", "/")
     assert status == 200 and body == b""
@@ -150,7 +152,7 @@ def test_repo_info(web, repo):
     status, info, headers = _call(web, "/api/repo")
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert info["service"] == "zcwt-web" and info["version"] == "0.2"
+    assert info["service"] == "zcwt-web" and info["version"] == "0.3"
     assert info["repo"] == "repo"
     assert info["head"] == repo.head()
     assert info["branch"] == repo.branch()
@@ -487,7 +489,9 @@ def test_token_auth(repo):
             "/api/assets/cyl-001/log",
             "/api/assets/cyl-001/diff",
             "/api/assets/cyl-001/verify",
+            "/api/assets/cyl-001/preview",
             "/api/assets/paper-001/content",
+            "/api/assets/paper-001/content?inline=1",
             "/api/locks",
             "/api/reviews",
         ):
@@ -504,6 +508,7 @@ def test_token_auth(repo):
         ("PUT", "/api/assets/cyl-001", "GET, HEAD"),
         ("DELETE", "/api/assets/cyl-001/log", "GET, HEAD"),
         ("PATCH", "/api/assets/cyl-001/verify", "GET, HEAD"),
+        ("POST", "/api/assets/cyl-001/preview", "GET, HEAD"),
         ("POST", "/api/repo", "GET, HEAD"),
         ("POST", "/api/me", "GET, HEAD"),
         ("POST", "/api/auth", "GET, HEAD"),
@@ -538,6 +543,8 @@ def test_head_requests(web):
         "/api/assets/cyl-001/log",
         "/api/assets/cyl-001/diff",
         "/api/assets/cyl-001/verify",
+        "/api/assets/cyl-001/preview",
+        "/api/assets/paper-001/preview",
         "/api/locks",
         "/api/reviews",
     )
@@ -566,6 +573,7 @@ def test_empty_repo(workdir):
             "/api/assets/ghost/diff",
             "/api/assets/ghost/verify",
             "/api/assets/ghost/content",
+            "/api/assets/ghost/preview",
         ):
             status, err, _ = _call(srv, path)
             assert status == 404 and err["error"] == "asset_not_found", path
@@ -1449,3 +1457,158 @@ def test_cli_serve_users(repo, workdir):
         assert status == 200 and me["actor"] == "bob"
     finally:
         _stop(proc)
+
+
+# ---- 预览：内联内容 MIME 与文本预览 ----
+
+
+def test_sniff_mime():
+    from zcwt.core.web import _sniff_mime
+
+    assert _sniff_mime(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8) == "image/png"
+    assert _sniff_mime(b"\xff\xd8\xff\xe0" + b"\x00" * 8) == "image/jpeg"
+    assert _sniff_mime(b"GIF87a" + b"\x00" * 8) == "image/gif"
+    assert _sniff_mime(b"RIFF\x10\x00\x00\x00WEBP" + b"\x00" * 8) == "image/webp"
+    assert _sniff_mime(b"RIFF\x10\x00\x00\x00WAVE" + b"\x00" * 8) == "audio/wav"
+    assert _sniff_mime(b"BM" + b"\x10\x00\x00\x00\x00\x00\x00\x00" + b"\x00" * 16) == "image/bmp"
+    assert _sniff_mime(b"OggS" + b"\x00" * 8) == "audio/ogg"
+    assert _sniff_mime(b"fLaC" + b"\x00" * 8) == "audio/flac"
+    assert _sniff_mime(b"ID3\x04" + b"\x00" * 8) == "audio/mpeg"
+    assert _sniff_mime(b"\xff\xfb\x90\x00") == "audio/mpeg"
+    assert _sniff_mime(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 8) == "video/mp4"
+    assert _sniff_mime(b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 8) == "audio/mp4"
+    assert _sniff_mime(b"\x1a\x45\xdf\xa3" + b"\x00" * 8) == "video/webm"
+    assert (
+        _sniff_mime(b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>') == "image/svg+xml"
+    )
+    assert _sniff_mime(b"  <!-- c -->\n<svg viewBox='0 0 1 1'></svg>") == "image/svg+xml"
+    # 识别不了：空内容、纯文本、只是恰好以 BM 开头、HTML
+    assert _sniff_mime(b"") is None
+    assert _sniff_mime(PAPER) is None
+    assert _sniff_mime(b"BMW is a car brand, not a bitmap") is None
+    assert _sniff_mime(b"<html><body>no svg</body></html>") is None
+
+
+def test_content_inline_mime(repo, web):
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+    repo.commit_content("img-001", png, "image", "feat: png")
+    repo.commit_content("img-002", svg, "image", "feat: svg")
+
+    # 默认仍是附件下载，不带 CSP
+    status, body, headers = _raw(web, "GET", "/api/assets/img-001/content")
+    assert status == 200 and body == png
+    assert headers["Content-Type"] == "application/octet-stream"
+    assert headers["Content-Disposition"] == 'attachment; filename="img-001"'
+    assert "Content-Security-Policy" not in headers
+
+    # inline=1：按魔数识别 MIME，内联返回并加 CSP sandbox
+    oid = repo.read_pointer("img-001")["oid"].removeprefix("sha256:")
+    for flag in ("1", "true", "yes"):
+        status, body, headers = _raw(web, "GET", f"/api/assets/img-001/content?inline={flag}")
+        assert status == 200 and body == png
+        assert headers["Content-Type"] == "image/png"
+        assert headers["Content-Disposition"] == 'inline; filename="img-001"'
+        assert headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["X-ZCWT-Oid"] == oid
+    status, body, headers = _raw(web, "GET", "/api/assets/img-002/content?inline=1")
+    assert status == 200 and headers["Content-Type"] == "image/svg+xml"
+
+    # 文本、二进制、配方资产即使 inline=1 也按附件返回（不把任意内容当文档内联渲染）
+    for asset in ("paper-001", "data-001", "cyl-001"):
+        status, body, headers = _raw(web, "GET", f"/api/assets/{asset}/content?inline=1")
+        assert status == 200, asset
+        assert headers["Content-Type"] == "application/octet-stream", asset
+        assert headers["Content-Disposition"].startswith("attachment;"), asset
+        assert "Content-Security-Policy" not in headers, asset
+
+    # inline=0 等同不内联；HEAD 同样带 MIME 但不写响应体
+    status, _, headers = _raw(web, "GET", "/api/assets/img-001/content?inline=0")
+    assert headers["Content-Type"] == "application/octet-stream"
+    status, body, headers = _raw(web, "HEAD", "/api/assets/img-001/content?inline=1")
+    assert status == 200 and body == b"" and headers["Content-Type"] == "image/png"
+    assert int(headers["Content-Length"]) == len(png)
+
+
+def test_preview_text(repo, web):
+    status, data, _ = _call(web, "/api/assets/paper-001/preview")
+    assert status == 200
+    assert data == {
+        "asset": "paper-001",
+        "rev": "HEAD",
+        "kind": "content",
+        "type": "text",
+        "size": len(PAPER),
+        "preview": "text",
+        "limit": 65536,
+        "text": PAPER.decode("utf-8"),
+        "truncated": False,
+    }
+
+    # max 按字节截断；size 仍是总大小
+    status, data, _ = _call(web, "/api/assets/paper-001/preview?max=5")
+    assert status == 200
+    assert data["text"] == PAPER[:5].decode("utf-8") == "# 标" and data["truncated"] is True
+    assert data["size"] == len(PAPER) and data["limit"] == 5
+
+    # max 校验
+    for bad in ("0", "-1", "1048577", "abc"):
+        status, err, _ = _call(web, f"/api/assets/paper-001/preview?max={bad}")
+        assert status == 400 and err["error"] == "invalid_request", bad
+
+    # 多块大文本：默认只返回前 64 KiB；max 上限 1 MiB 内可取全
+    big = "".join(f"line {i}\n" for i in range(20000)).encode("utf-8")
+    repo.commit_content("big-001", big, "text", "feat: 大文本")
+    status, data, _ = _call(web, "/api/assets/big-001/preview")
+    assert status == 200 and data["size"] == len(big) and data["truncated"] is True
+    assert data["text"] == big[:65536].decode("utf-8")
+    status, data, _ = _call(web, "/api/assets/big-001/preview?max=1048576")
+    assert status == 200 and data["text"] == big.decode("utf-8") and data["truncated"] is False
+
+    # 非 UTF-8 字节用替换字符显示，不报错
+    repo.commit_content("bad-001", b"ok\xff\xfe\n", "text", "feat: 非 UTF-8")
+    status, data, _ = _call(web, "/api/assets/bad-001/preview")
+    assert status == 200 and data["text"] == "ok\ufffd\ufffd\n"
+
+    # 版本 / 未知资产
+    status, err, _ = _call(web, "/api/assets/paper-001/preview?rev=HEAD~9")
+    assert status == 400 and err["error"] == "unknown_rev"
+    status, err, _ = _call(web, "/api/assets/ghost/preview")
+    assert status == 404 and err["error"] == "asset_not_found"
+
+
+def test_preview_modes(repo, web):
+    repo.commit_content("img-001", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image", "feat: png")
+    repo.commit_content("song-001", b"ID3" + b"\x00" * 16, "audio", "feat: mp3")
+    repo.commit_content("clip-001", b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16, "video", "feat: mp4")
+    repo.commit_content("blob-001", b"\x00\x01\x02\x03", "asset", "feat: raw")
+    repo.commit_content("tbl-001", b"id,name\n1,a\n", "dataset", "feat: 表格")
+    repo.commit_content("doc-001", b"# paper\n", "paper", "feat: 论文")
+
+    for asset, mode in (("img-001", "image"), ("song-001", "audio"), ("clip-001", "video"), ("blob-001", "none")):
+        status, data, _ = _call(web, f"/api/assets/{asset}/preview")
+        assert status == 200 and data["preview"] == mode and data["text"] is None, asset
+        assert data["truncated"] is False, asset
+
+    # 数据集（dataset facet）与论文（继承 text facet）按文本预览
+    status, data, _ = _call(web, "/api/assets/tbl-001/preview")
+    assert data["type"] == "dataset" and data["preview"] == "text" and data["text"] == "id,name\n1,a\n"
+    status, data, _ = _call(web, "/api/assets/doc-001/preview")
+    assert data["type"] == "paper" and data["preview"] == "text" and data["text"] == "# paper\n"
+
+    # 配方资产：无文本，size 取指针
+    status, data, _ = _call(web, "/api/assets/cyl-001/preview")
+    assert status == 200 and data["kind"] == "recipe" and data["type"] is None
+    assert data["preview"] == "none" and data["text"] is None
+    assert data["size"] == int(repo.read_pointer("cyl-001")["size"])
+
+    # 快照缺失 → 404 blob_not_found；内容损坏 → 500 corrupt_blob
+    repo.commit_content("gone-001", b"hello\n", "text", "feat: 将被删除")
+    repo.cas._blob_path(repo.read_pointer("gone-001")["oid"].removeprefix("sha256:")).unlink()
+    status, err, _ = _call(web, "/api/assets/gone-001/preview")
+    assert status == 404 and err["error"] == "blob_not_found"
+    chunk = repo.cas.manifest(repo.read_pointer("paper-001")["oid"].removeprefix("sha256:"))["chunks"][0]
+    repo.cas._chunk_path(chunk).write_bytes(b"tampered")
+    status, err, _ = _call(web, "/api/assets/paper-001/preview")
+    assert status == 500 and err["error"] == "corrupt_blob"
