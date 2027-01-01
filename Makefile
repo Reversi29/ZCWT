@@ -1,4 +1,4 @@
-.PHONY: check test spdx demo
+.PHONY: check test spdx demo check-freecad
 
 check: spdx test
 
@@ -14,3 +14,6 @@ spdx:
 
 test:
 	pytest
+
+check-freecad:
+	python3 scripts/check_freecad.py

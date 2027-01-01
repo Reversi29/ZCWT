@@ -7,6 +7,7 @@
 ```sh
 make check                                    # SPDX 文件头检查 + 测试
 make demo                                     # 圆柱 + FreeCAD + 论文 + 平台能力 + 语义合并端到端演示
+make check-freecad                            # FreeCAD 真机冒烟（无 FreeCAD 时跳过）
 python3 -m zcwt.cli types                     # 列出内置类型
 python3 -m zcwt.cli types show paper          # 查看类型详情
 python3 -m zcwt.cli ir validate <ir.json>     # 校验一份配方 IR

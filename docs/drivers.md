@@ -69,6 +69,10 @@
 → 默认内核（能覆盖配方全部算子时）→ 唯一能覆盖全部算子的内核 → 兜底默认内核（不认识的算子交重放引擎标 `degraded`）。
 CLI 的 `replay / commit / verify / merge` 都走注册表，可用 `--kernel <id>` 指定；未知内核 id 会报错并列出可用内核。
 
+真机冒烟：`python3 scripts/check_freecad.py [--fcstd <文件.FCStd>]`（或 `make check-freecad`）——定位 FreeCAD，
+重放一份圆柱配方并核对体积 / 包围盒 / 两次重放一致；给 `--fcstd` 时额外做一次桥接提取并校验 IR。
+找不到 FreeCAD 时打印安装与 `ZCWT_FREECAD` 指定方式并跳过（`--strict` 时退出码 2）。
+
 ### 2.4 桥接协议
 
 ```
