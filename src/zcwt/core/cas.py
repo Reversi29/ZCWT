@@ -16,6 +16,7 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Iterator
 
 MIN_CHUNK = 1024
 MAX_CHUNK = 16384
@@ -74,6 +75,55 @@ def chunk_bytes(data: bytes, min_size: int = MIN_CHUNK, max_size: int = MAX_CHUN
     return chunks
 
 
+def chunk_stream(
+    stream: Any,
+    min_size: int = MIN_CHUNK,
+    max_size: int = MAX_CHUNK,
+    read_size: int = 65536,
+) -> Iterator[bytes]:
+    """流式分块：从二进制流增量读取，切出的块与 chunk_bytes(整份内容) 完全一致。
+
+    内存只占「一个未切出的块 + 读缓冲」，用于把大文件直接写入 CAS 而不整份读入。
+    """
+    mask = (1 << _AVG_BITS) - 1
+    buf = bytearray()
+    eof = False
+
+    def fill(need: int) -> None:
+        nonlocal eof
+        while len(buf) < need and not eof:
+            data = stream.read(read_size)
+            if not data:
+                eof = True
+                break
+            buf.extend(data)
+
+    while True:
+        fill(min_size + 1)
+        if not buf:
+            return
+        if len(buf) <= min_size and eof:
+            yield bytes(buf)
+            return
+        h = 0
+        i = min_size
+        cut = -1
+        while i < max_size:
+            if i >= len(buf):
+                fill(i + 1)
+                if i >= len(buf):
+                    break
+            h = ((h << 1) + _GEAR[buf[i]]) & 0xFFFFFFFF
+            i += 1
+            if (h & mask) == 0:
+                cut = i
+                break
+        if cut < 0:
+            cut = min(len(buf), max_size) if eof else max_size
+        yield bytes(buf[:cut])
+        del buf[:cut]
+
+
 class CasStore:
     """本地内容寻址存储。"""
 
@@ -125,6 +175,97 @@ class CasStore:
         if hashlib.sha256(data).hexdigest() != oid:
             raise CorruptBlobError(f"blob {oid} 校验失败")
         return data
+
+    # ---- 流式读写与大文件校验（内存只占一块） ----
+
+    def put_stream(self, stream: Any) -> BlobRef:
+        """从二进制流写入一份内容：边读边分块、边算整体 sha256，不整份读入内存。"""
+        digest = hashlib.sha256()
+        size = 0
+        hashes: list[str] = []
+        for chunk in chunk_stream(stream):
+            h = hashlib.sha256(chunk).hexdigest()
+            hashes.append(h)
+            size += len(chunk)
+            digest.update(chunk)
+            path = self._chunk_path(h)
+            if not path.is_file():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(path, chunk)
+        oid = digest.hexdigest()
+        manifest_path = self._blob_path(oid)
+        if not manifest_path.is_file():
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest = {"oid": oid, "size": size, "chunks": hashes}
+            _atomic_write(manifest_path, json.dumps(manifest).encode("utf-8"))
+        return BlobRef(oid=oid, size=size, chunk_count=len(hashes))
+
+    def put_file(self, path: str | Path) -> BlobRef:
+        """把磁盘文件流式写入 CAS（大文件不整份读入内存）。"""
+        with open(path, "rb") as fh:
+            return self.put_stream(fh)
+
+    def verify_blob(self, oid: str) -> str:
+        """流式校验 blob：逐块读文件、校验块哈希，整体 sha256 边读边算，不拼接整份内容。
+
+        清单不存在抛 FileNotFoundError；块缺失 / 损坏、大小或整体摘要与 oid 不符抛 CorruptBlobError。
+        通过时返回计算出的摘要（等于 oid）。
+        """
+        manifest_path = self._blob_path(oid)
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"blob 不存在：{oid}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        digest = hashlib.sha256()
+        total = 0
+        for h in manifest["chunks"]:
+            chunk_path = self._chunk_path(h)
+            if not chunk_path.is_file():
+                raise CorruptBlobError(f"缺少块 {h}（blob {oid}）")
+            data = chunk_path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != h:
+                raise CorruptBlobError(f"块 {h} 校验失败（blob {oid}）")
+            digest.update(data)
+            total += len(data)
+        if total != manifest.get("size", total):
+            raise CorruptBlobError(f"blob {oid} 校验失败（大小 {total} 与清单 {manifest.get('size')} 不一致）")
+        actual = digest.hexdigest()
+        if actual != oid:
+            raise CorruptBlobError(f"blob {oid} 校验失败")
+        return actual
+
+    def get_to_file(self, oid: str, path: str | Path) -> int:
+        """流式还原 blob 到文件：逐块写入临时文件并边写边算整体 sha256，校验通过后原子替换。
+
+        校验失败时删除临时文件、不覆盖目标文件。返回写入的字节数。
+        """
+        manifest_path = self._blob_path(oid)
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"blob 不存在：{oid}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.zcwt-tmp-{os.getpid()}-{threading.get_ident()}")
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with open(tmp, "wb") as out:
+                for h in manifest["chunks"]:
+                    chunk_path = self._chunk_path(h)
+                    if not chunk_path.is_file():
+                        raise CorruptBlobError(f"缺少块 {h}（blob {oid}）")
+                    data = chunk_path.read_bytes()
+                    if hashlib.sha256(data).hexdigest() != h:
+                        raise CorruptBlobError(f"块 {h} 校验失败（blob {oid}）")
+                    out.write(data)
+                    digest.update(data)
+                    total += len(data)
+            if total != manifest.get("size", total) or digest.hexdigest() != oid:
+                raise CorruptBlobError(f"blob {oid} 校验失败")
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        return total
 
     # ---- 块与清单级读写（供远程同步使用） ----
 

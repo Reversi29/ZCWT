@@ -7,6 +7,8 @@
     assets/<asset_id>/meta.json      类型元数据（type / facets / identity / lineage）
     assets/<asset_id>/snapshot.zcwt  快照指针（version / oid / size）
     .zcwt/cas/                       本地 CAS（被 .gitignore 忽略）
+    .zcwt/locks.json                 本地锁表（指定协调服务后改由服务端持有）
+    .zcwt/reviews.json               本地审阅表（指定协调服务后改由服务端持有）
 
 资产分两种：
 - 配方资产（commit_asset）：recipe.json + snapshot.zcwt，diff 走 IR 语义 diff；
@@ -24,10 +26,12 @@ from pathlib import Path
 from typing import Any
 
 from zcwt.core.cas import CasStore, CorruptBlobError
+from zcwt.core.coord import COORD_ENV, TOKEN_ENV, CoordRemote, RemoteLockManager, RemoteReviewManager
 from zcwt.core.locks import Lock, LockError, LockManager
 from zcwt.core.permissions import MEMBERS_FILE, Policy
 from zcwt.core.registry import TypeRegistry, default_registry
 from zcwt.core.replay import rebuild_hash, replay
+from zcwt.core.reviews import ReviewManager
 from zcwt.ir.diff import diff_documents
 from zcwt.ir.validate import ValidationError, validate_document
 from zcwt.sdk.kernel import Kernel
@@ -85,6 +89,7 @@ class Repo:
         root: str | Path,
         registry: TypeRegistry | None = None,
         actor: str | None = None,
+        coord: str | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         if not (self.root / ".git").exists():
@@ -93,7 +98,15 @@ class Repo:
         self.registry = registry if registry is not None else default_registry()
         self.actor = actor or os.environ.get("ZCWT_USER") or "local"
         self.policy = Policy(self.root)
-        self.locks_store = LockManager(self.root / ".zcwt" / "locks.json")
+        # 协调服务：指定后锁与审阅读写远端共享状态；未指定时用本地 .zcwt/*.json
+        coord_url = coord or os.environ.get(COORD_ENV) or None
+        self.coord_remote: CoordRemote | None = None
+        self.locks_store: LockManager | RemoteLockManager
+        if coord_url:
+            self.coord_remote = CoordRemote(coord_url, token=os.environ.get(TOKEN_ENV) or None)
+            self.locks_store = RemoteLockManager(self.coord_remote, self.actor)
+        else:
+            self.locks_store = LockManager(self.root / ".zcwt" / "locks.json")
 
     @classmethod
     def init(
@@ -158,6 +171,12 @@ class Repo:
 
     def locks(self) -> list[Lock]:
         return self.locks_store.all()
+
+    def reviews(self) -> ReviewManager | RemoteReviewManager:
+        """审阅表：默认本地 .zcwt/reviews.json；配置了协调服务时读写远端共享审阅。"""
+        if self.coord_remote is not None:
+            return RemoteReviewManager(self.coord_remote, self.policy)
+        return ReviewManager(self.root / ".zcwt" / "reviews.json", self.policy)
 
     def commit_asset(self, asset_id: str, recipe: dict[str, Any], kernel: Kernel, message: str) -> CommitInfo:
         """重放配方 → 快照入 CAS → 配方与指针写入工作区 → git commit。"""
@@ -319,6 +338,11 @@ class Repo:
         oid = self.read_pointer(asset_id, rev)["oid"].removeprefix("sha256:")
         return self.cas.get_bytes(oid)
 
+    def export_snapshot(self, asset_id: str, path: str | Path, rev: str = "HEAD") -> int:
+        """把版本的快照流式导出为文件：逐块校验、写入临时文件、校验通过后原子替换，不整份读入内存。"""
+        oid = self.read_pointer(asset_id, rev)["oid"].removeprefix("sha256:")
+        return self.cas.get_to_file(oid, path)
+
     # ---- 比较与校验 ----
 
     def diff(self, asset_id: str, rev_a: str = "HEAD~1", rev_b: str = "HEAD") -> dict[str, Any]:
@@ -410,10 +434,11 @@ class Repo:
             pointer = self.read_pointer(asset_id, rev)
             stored = pointer.get("oid", "")
             try:
-                data = self.read_snapshot(asset_id, rev)
+                # 流式校验：逐块校验并边读边算整体 sha256，不把整份内容拼进内存
+                actual = self.cas.verify_blob(stored.removeprefix("sha256:"))
             except (FileNotFoundError, CorruptBlobError):
                 return VerifyResult(ok=False, rebuild_hash="", stored_hash=stored, kind="content")
-            digest = rebuild_hash(data)
+            digest = "sha256:" + actual
             return VerifyResult(ok=digest == stored, rebuild_hash=digest, stored_hash=stored, kind="content")
 
         if kernel is None:

@@ -240,7 +240,7 @@ def pull_cas(repo: Repo, remote: CasRemote | HttpCasRemote | str | Path, revs: I
             bytes_sent += len(data)
         repo.cas.write_manifest(oid, int(manifest["size"]), chunk_list)
         try:
-            repo.cas.get_bytes(oid)
+            repo.cas.verify_blob(oid)  # 流式整体校验，不把整份内容拼进内存
         except CorruptBlobError as exc:
             repo.cas.remove_blob(oid)  # 不留半成品清单
             raise SyncError(f"blob {oid} 校验失败：{exc}") from exc

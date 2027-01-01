@@ -4,9 +4,11 @@
 CAS 远端只负责内容层：快照按内容定义分块，块以 sha256 寻址，因此可以只传对方缺的块。
 
 - 实现：`src/zcwt/core/sync.py`（`push` / `pull` / `fetch` / `gc`、`CasRemote`、`TransferStats`、`GcStats`），
-  `src/zcwt/core/cas.py` 增块 / 清单级读写接口，`src/zcwt/core/cas_http.py` 为 HTTP 端点与客户端（见第 6 节）。
+  `src/zcwt/core/cas.py` 增块 / 清单级读写接口与流式接口（`put_stream` / `put_file` / `verify_blob` / `get_to_file`），
+  `src/zcwt/core/cas_http.py` 为 HTTP 端点与客户端（见第 6 节），`src/zcwt/core/coord.py` 为同端口的协调层（锁与审阅，见第 6.3 节）。
 - 入口：`zcwt push | pull | fetch [--cas DIR|URL] [--git-remote origin] [--branch B] [--no-git]`，`zcwt gc [--dry-run]`，
-  `zcwt cas serve --root DIR [--host H] [--port P] [--token T]`。
+  `zcwt export --asset ID OUT [REV]`，
+  `zcwt cas serve --root DIR [--host H] [--port P] [--token T] [--coord-root DIR] [--members FILE]`。
 - CAS 远端默认取 `--cas`，否则取环境变量 `ZCWT_CAS_REMOTE`；`http://` / `https://` 地址走 HTTP 端点，其余当本地目录。
 
 ## 1. 为什么不用 Git 传快照
@@ -19,6 +21,11 @@ Git 里存的是 `recipe.json` / `meta.json` / `snapshot.zcwt`（几十字节的
 - 每个资产提交的 `snapshot.zcwt` 记录 blob oid = `sha256(整份内容)`；
 - blob 清单 `blobs/<o[:2]>/<oid>.json`：`{"oid", "size", "chunks": [块哈希, ...]}`；
 - 块文件 `chunks/<h[:2]>/<h>`，`h = sha256(块内容)`；块读写都会校验哈希。
+- 流式接口（大文件不整份进内存，内存只占「一块 + 读缓冲」）：
+  - `chunk_stream(stream)` 增量分块，切出的块与 `chunk_bytes(整份内容)` 完全一致；
+  - `CasStore.put_stream(stream)` / `put_file(path)` 边读边分块、边算整体 sha256 写入 CAS；
+  - `CasStore.verify_blob(oid)` 逐块校验并边读边算整体 sha256（替代把整份内容拼进内存的校验）；
+  - `CasStore.get_to_file(oid, path)` 逐块还原到临时文件，校验通过后原子替换目标文件。
 
 ## 3. push
 
@@ -38,8 +45,8 @@ Git 里存的是 `recipe.json` / `meta.json` / `snapshot.zcwt`（几十字节的
 - 补齐逻辑 `pull_cas(repo, remote, revs)`：
   - 本地已有该 blob 清单 → 跳过（`blobs_skipped`）；
   - 远端没有清单 → `SyncError`「远端缺少 blob …」，提示先在拥有内容的仓库 push；
-  - 下载本地缺的块（本地已有的块不传，跨 blob 共享），逐块校验 sha256，写清单，再用 `get_bytes` 整体校验一次；
-    整体校验失败会删掉清单，不留半成品。
+  - 下载本地缺的块（本地已有的块不传，跨 blob 共享），逐块校验 sha256，写清单，再用 `verify_blob` 流式整体校验一次
+    （逐块读、边读边算 sha256，不把整份内容拼进内存）；整体校验失败会删掉清单，不留半成品。
 
 ## 5. gc
 
@@ -100,15 +107,30 @@ zcwt push --cas http://127.0.0.1:8787
 ZCWT_CAS_REMOTE=http://127.0.0.1:8787 ZCWT_CAS_TOKEN=s3cret zcwt pull
 ```
 
+### 6.3 协调端点（锁与审阅）
+
+同一个 `zcwt cas serve` 进程还提供协调层端点（`/v1/locks`、`/v1/reviews`），让锁与审阅跨机共享：
+客户端 `--coord http://…` 或 `ZCWT_COORD_REMOTE` 后，`lock` / `review` 命令、`commit` 前的锁检查与
+`merge --review` 的审阅门禁都读写服务端的共享状态；未指定时仍是本地 `.zcwt/*.json`。
+状态落在 `<coord_root>/locks.json`、`<coord_root>/reviews.json`（默认 `<root>/coord`），可选 `--members`
+指向仓库的 `members.json` 让服务端按成员角色把关。接口、错误码与限制见 `platform.md` 第 6 节。
+
+```sh
+zcwt cas serve --root /srv/zcwt-cas --port 8787 --token s3cret --members /srv/zcwt-repo/members.json
+ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_CAS_TOKEN=s3cret zcwt lock acquire doc --reason "编辑中"
+```
+
 ## 7. 限制（v0.1）
 
 - 远端有两种形态：本地目录与 HTTP 端点。本地目录没有并发控制与配额；HTTP 端点没有 TLS（需要时放在
   nginx / Caddy 等反向代理后面）、没有配额 / 限流 / 多用户鉴权（单个共享 token），也没有远程删除与 gc 接口
   （服务端目录请直接在其文件系统上维护）。
 - HTTP 服务端是单进程多线程的 stdlib 服务器，适合小团队 / 内网；大规模部署应换更前面的网关或对象存储。
-- 每个块整块读入内存（块上限 16 KiB）；清单请求体上限 16 MiB（约对应 1 GB 内容）。大文件流式校验仍是后续项。
+- 每个块整块读入内存（块上限 16 KiB）；清单请求体上限 16 MiB（约对应 1 GB 内容）。
+- 校验、导出与写入是流式的（逐块处理，内存只占一块）；但语义 diff / 类型提取（`read_snapshot`、`diff`、`merge`）
+  仍需把整份内容读入内存，大二进制文件（`binary` / 音视频）的语义操作暂未流式化。
 - `pull` 使用 `--ff-only`：分叉时直接报错，需先手工 rebase / merge。
-- 整体校验会把完整内容拼进内存（单文件级内存占用）。
-- 锁（`.zcwt/locks.json`）与审阅（`.zcwt/reviews.json`）仍是本地协调状态，不随 push / pull 同步；
-  跨机共享留给后续（服务端或可同步元数据分支）。
+- 锁与审阅默认是本地文件（`.zcwt/locks.json`、`.zcwt/reviews.json`），不随 push / pull 同步；
+  指定协调服务（`--coord` / `ZCWT_COORD_REMOTE`，服务端即 `zcwt cas serve`）后跨机共享，见第 6.3 节与
+  `platform.md` 第 6 节。协调服务是单点，没有离线队列。
 - `gc` 只清理本地 CAS，不处理进行中的写入（单机本地使用）。

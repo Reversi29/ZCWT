@@ -21,7 +21,6 @@ from typing import Any
 
 from zcwt.core.kernels import kernel_for
 from zcwt.core.repo import CommitInfo, Repo, RepoError
-from zcwt.core.reviews import ReviewManager
 from zcwt.ir.merge import merge_documents
 from zcwt.sdk.kernel import Kernel
 
@@ -235,7 +234,7 @@ def _require_approved_review(
 ) -> None:
     if not review_id:
         raise MergeError("该类型的合并策略为 manual，需要提供已批准的审阅（--review）")
-    manager = ReviewManager(repo.root / ".zcwt" / "reviews.json", repo.policy)
+    manager = repo.reviews()
     try:
         review = manager.get(review_id)
     except Exception as exc:  # ReviewError

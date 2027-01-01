@@ -100,7 +100,7 @@ merge_asset(repo, asset, theirs, message, kernel=None, base=None, review_id=None
 
 ## 5. 审阅门禁
 
-`manual` 策略复用 M4 的审阅（`.zcwt/reviews.json`）：
+`manual` 策略复用 M4 的审阅（默认 `.zcwt/reviews.json`；配置协调服务后读服务端共享审阅，见 `platform.md` 第 6 节）：
 
 1. 贡献者发起审阅：`zcwt review open --asset <id> --from <ours> --to <theirs> --title ...`
 2. 审阅人评论、给出结论：`zcwt review decide <id> --verdict approved`

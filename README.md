@@ -16,6 +16,7 @@ python3 -m zcwt.cli ir validate <ir.json>     # 校验一份配方 IR
 python3 -m zcwt.cli extract <a.FCStd> -o recipe.json   # 从 FreeCAD 文档提取配方 IR
 python3 -m zcwt.cli commit <file> --asset <id> --type paper -m "v1"   # 按类型提交内容资产
 python3 -m zcwt.cli meta --asset <id>         # 查看类型与身份元数据
+python3 -m zcwt.cli export --asset <id> <out> # 流式导出快照（逐块校验，通过后原子替换）
 
 # 平台能力（权限、锁、审阅、导入），当前用户用 ZCWT_USER 指定
 ZCWT_USER=alice python3 -m zcwt.cli member add bob --role contributor
@@ -35,11 +36,16 @@ python3 -m zcwt.cli gc [--dry-run]                             # 清理不被任
 # HTTP CAS 端点：--cas 也可以是 http:// 地址（鉴权用 --token / ZCWT_CAS_TOKEN）
 python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--token s3cret]
 python3 -m zcwt.cli push --cas http://127.0.0.1:8787
+
+# 协调层：锁与审阅跨机共享（--coord 或 ZCWT_COORD_REMOTE；与 CAS 端点同端口、同 token）
+python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--coord-root DIR] [--members members.json]
+ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=bob python3 -m zcwt.cli lock acquire <asset> --reason "编辑中"
+python3 -m zcwt.cli --coord http://127.0.0.1:8787 review list
 ```
 
 提交作者取当前用户 `ZCWT_USER`（默认 `local`），邮箱为 `<actor>@zcwt.local`；提交只带 `assets/` 下的改动。
 
-平台能力说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步说明见 `docs/sync.md`，插件说明见 `docs/plugins.md`。
+平台能力（含协调服务跨机共享）说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步与 HTTP 端点说明见 `docs/sync.md`，插件说明见 `docs/plugins.md`。
 
 `pip install -e .` 后可直接用 `zcwt` 命令（等价于 `python3 -m zcwt.cli`）。第三方内核、驱动、facet、类型以 entry points 插件包发布，安装即生效；`ZCWT_PLUGINS=0` 可临时禁用插件加载。
 

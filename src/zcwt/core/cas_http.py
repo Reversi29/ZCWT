@@ -12,6 +12,21 @@
     GET  /v1/chunks/<h>            读取块（原始字节）
     PUT  /v1/chunks/<h>            写入块（原始字节，sha256 必须等于 h）
 
+同一个服务端还提供协调层端点（锁与审阅跨机共享，见 coord.py）：
+
+    GET    /v1/locks                  列出全部锁
+    GET    /v1/locks/<asset>          读取某个资产的锁（404 表示未锁定）
+    PUT    /v1/locks/<asset>          加锁（X-ZCWT-Actor 为持有人；他人持锁 409）
+    DELETE /v1/locks/<asset>          解锁（持有人本人，或具备 unlock.any 的成员）
+    GET    /v1/reviews[?status=…]     列出审阅
+    POST   /v1/reviews                发起审阅 {"asset", "from", "to", "title"}
+    GET    /v1/reviews/<id>           读取审阅
+    POST   /v1/reviews/<id>/comments  添加评论 {"body"}
+    POST   /v1/reviews/<id>/decisions 给出结论 {"verdict", "note"}
+
+协调端点的写操作都要带 `X-ZCWT-Actor`（当前操作者），权限按服务端的成员策略判定
+（`--members` 指向仓库的 members.json；未配置时按单用户模式放行）。
+
 服务端只接受自洽的内容：PUT 块时校验 sha256；PUT 清单时校验块齐全、拼接后长度与
 sha256 与 oid 一致，不通过返回 422。清单与块都是「先块后清单」写入，且写文件是
 临时文件 + 原子替换，并发读不会看到半截内容。
@@ -36,9 +51,13 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from zcwt.core.cas import CasStore, CorruptBlobError
+from zcwt.core.coord import ACTOR_HEADER, CoordStore
+from zcwt.core.locks import LockError
+from zcwt.core.permissions import PermissionDenied
+from zcwt.core.reviews import VERDICTS, ReviewError
 from zcwt.core.sync import SyncError
 
 API_VERSION = "0.1"
@@ -49,6 +68,8 @@ _MAX_MANIFEST_CHUNKS = 1_000_000
 _DEFAULT_MAX_CHUNK_BYTES = 1 << 20  # 单个块请求体上限（分块最大 16 KiB）
 _DEFAULT_MAX_MANIFEST_BYTES = 16 << 20  # 清单请求体上限（1 GB 内容约 4 MB 清单）
 _DRAIN_LIMIT = 64 << 20  # 超限但不超过此值的请求体会先读掉再回 413，避免客户端写一半被重置
+_DEFAULT_MAX_COORD_BYTES = 1 << 20  # 协调端点（锁 / 审阅）JSON 请求体上限
+_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def is_http_url(value: str) -> bool:
@@ -207,9 +228,11 @@ class HttpCasRemote:
 @dataclass
 class _ServerState:
     store: CasStore
+    coord: CoordStore
     token: str | None
     max_chunk_bytes: int
     max_manifest_bytes: int
+    max_coord_bytes: int
     verbose: bool
 
 
@@ -353,6 +376,10 @@ class _CasHandler(BaseHTTPRequestHandler):
             self._chunks(method, path[len("/v1/chunks/") :], head_only)
         elif path.startswith("/v1/blobs/"):
             self._blobs(method, path[len("/v1/blobs/") :], head_only)
+        elif path == "/v1/locks" or path.startswith("/v1/locks/"):
+            self._locks(method, path, head_only)
+        elif path == "/v1/reviews" or path.startswith("/v1/reviews/"):
+            self._reviews(method, path, head_only)
         else:
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
 
@@ -432,6 +459,202 @@ class _CasHandler(BaseHTTPRequestHandler):
             return
         self._method_not_allowed("GET, HEAD, PUT", head_only=head_only)
 
+    # ---- 协调层：锁与审阅 ----
+
+    def _actor(self, head_only: bool = False) -> str | None:
+        """取请求头 X-ZCWT-Actor；缺失或不合法时已回 400 并返回 None。"""
+        actor = (self.headers.get(ACTOR_HEADER) or "").strip()
+        if not actor:
+            self._error(
+                400, "actor_required", f"缺少请求头 {ACTOR_HEADER}（当前操作者）", head_only=head_only
+            )
+            return None
+        if len(actor) > 128 or any(ord(ch) < 32 for ch in actor):
+            self._error(400, "invalid_actor", "操作者名称不合法", head_only=head_only)
+            return None
+        return actor
+
+    def _json_body(self, limit: int, head_only: bool = False) -> dict | None:
+        """读取 JSON 对象请求体；空请求体视为 {}；失败时已回错误响应并返回 None。"""
+        body = self._read_body(limit)
+        if body is None:
+            return None
+        if not body:
+            return {}
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._error(400, "invalid_json", f"请求体不是合法 JSON：{exc}", head_only=head_only)
+            return None
+        if not isinstance(payload, dict):
+            self._error(400, "invalid_request", "请求体必须是 JSON 对象", head_only=head_only)
+            return None
+        return payload
+
+    def _locks(self, method: str, path: str, head_only: bool) -> None:
+        rest = path[len("/v1/locks") :]
+        if rest in ("", "/"):
+            if method != "GET":
+                self._method_not_allowed("GET", head_only=head_only)
+                return
+            locks = self.state.coord.locks_all()
+            self._json(200, {"locks": [lock.to_dict() for lock in locks]}, head_only=head_only)
+            return
+        asset = unquote(rest[1:])
+        if not _ASSET_ID_RE.match(asset):
+            self._error(400, "invalid_asset", f"资产 id 不合法：{asset!r}", head_only=head_only)
+            return
+        if method == "GET":
+            lock = self.state.coord.get_lock(asset)
+            if lock is None:
+                self._error(404, "lock_not_found", f"资产 {asset} 未锁定", head_only=head_only)
+                return
+            self._json(200, lock.to_dict(), head_only=head_only)
+            return
+        if method == "PUT":
+            actor = self._actor(head_only)
+            if actor is None:
+                return
+            payload = self._json_body(self.state.max_coord_bytes, head_only)
+            if payload is None:
+                return
+            reason = payload.get("reason", "")
+            if not isinstance(reason, str):
+                self._error(400, "invalid_request", "reason 必须是字符串", head_only=head_only)
+                return
+            try:
+                created, lock = self.state.coord.acquire(asset, actor, reason)
+            except PermissionDenied as exc:
+                self._error(403, "forbidden", str(exc), head_only=head_only)
+                return
+            except LockError as exc:
+                self._error(409, "lock_held", str(exc), head_only=head_only)
+                return
+            self._json(201 if created else 200, lock.to_dict(), head_only=head_only)
+            return
+        if method == "DELETE":
+            actor = self._actor(head_only)
+            if actor is None:
+                return
+            try:
+                lock = self.state.coord.release(asset, actor)
+            except PermissionDenied as exc:
+                self._error(403, "forbidden", str(exc), head_only=head_only)
+                return
+            except LockError as exc:
+                self._error(404, "lock_not_found", str(exc), head_only=head_only)
+                return
+            self._json(200, lock.to_dict(), head_only=head_only)
+            return
+        self._method_not_allowed("GET, PUT, DELETE", head_only=head_only)
+
+    def _reviews(self, method: str, path: str, head_only: bool) -> None:
+        parts = [unquote(part) for part in path[len("/v1/reviews") :].split("/") if part]
+        if not parts:
+            self._reviews_collection(method, head_only)
+            return
+        review_id = parts[0]
+        if len(parts) == 1:
+            if method != "GET":
+                self._method_not_allowed("GET", head_only=head_only)
+                return
+            try:
+                review = self.state.coord.get_review(review_id)
+            except ReviewError as exc:
+                self._error(404, "review_not_found", str(exc), head_only=head_only)
+                return
+            self._json(200, review.to_dict(), head_only=head_only)
+            return
+        if len(parts) == 2 and parts[1] in ("comments", "decisions"):
+            self._review_action(method, review_id, parts[1], head_only)
+            return
+        self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
+
+    def _reviews_collection(self, method: str, head_only: bool) -> None:
+        if method == "GET":
+            status = (parse_qs(urlsplit(self.path).query).get("status") or [None])[0]
+            reviews = self.state.coord.reviews_list(status)
+            self._json(200, {"reviews": [review.to_dict() for review in reviews]}, head_only=head_only)
+            return
+        if method != "POST":
+            self._method_not_allowed("GET, POST", head_only=head_only)
+            return
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        payload = self._json_body(self.state.max_coord_bytes, head_only)
+        if payload is None:
+            return
+        asset = payload.get("asset")
+        rev_from = payload.get("from")
+        rev_to = payload.get("to")
+        title = payload.get("title", "")
+        for name, value in (("asset", asset), ("from", rev_from), ("to", rev_to), ("title", title)):
+            if not isinstance(value, str):
+                self._error(400, "review_invalid", f"发起审阅需要字符串字段 {name}", head_only=head_only)
+                return
+        if not asset or not rev_from or not rev_to:
+            self._error(400, "review_invalid", "发起审阅需要 asset、from、to", head_only=head_only)
+            return
+        if not _ASSET_ID_RE.match(asset):
+            self._error(400, "invalid_asset", f"资产 id 不合法：{asset!r}", head_only=head_only)
+            return
+        try:
+            review = self.state.coord.open_review(actor, asset, rev_from, rev_to, title)
+        except PermissionDenied as exc:
+            self._error(403, "forbidden", str(exc), head_only=head_only)
+            return
+        except ReviewError as exc:
+            self._error(409, "review_conflict", str(exc), head_only=head_only)
+            return
+        self._json(201, review.to_dict(), head_only=head_only)
+
+    def _review_action(self, method: str, review_id: str, action: str, head_only: bool) -> None:
+        if method != "POST":
+            self._method_not_allowed("POST", head_only=head_only)
+            return
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        payload = self._json_body(self.state.max_coord_bytes, head_only)
+        if payload is None:
+            return
+        if not self.state.coord.has_review(review_id):
+            self._error(404, "review_not_found", f"审阅 {review_id} 不存在", head_only=head_only)
+            return
+        try:
+            if action == "comments":
+                body = payload.get("body", "")
+                if not isinstance(body, str):
+                    self._error(400, "review_invalid", "body 必须是字符串", head_only=head_only)
+                    return
+                if not body.strip():
+                    self._error(400, "review_invalid", "评论内容不能为空", head_only=head_only)
+                    return
+                review = self.state.coord.comment_review(actor, review_id, body)
+            else:
+                verdict = payload.get("verdict")
+                note = payload.get("note", "")
+                if verdict not in VERDICTS:
+                    self._error(
+                        400,
+                        "review_invalid",
+                        f"未知结论：{verdict!r}（应为 approved 或 rejected）",
+                        head_only=head_only,
+                    )
+                    return
+                if not isinstance(note, str):
+                    self._error(400, "review_invalid", "note 必须是字符串", head_only=head_only)
+                    return
+                review = self.state.coord.decide_review(actor, review_id, verdict, note)
+        except PermissionDenied as exc:
+            self._error(403, "forbidden", str(exc), head_only=head_only)
+            return
+        except ReviewError as exc:
+            self._error(409, "review_conflict", str(exc), head_only=head_only)
+            return
+        self._json(200, review.to_dict(), head_only=head_only)
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         self._handle("GET")
 
@@ -461,17 +684,25 @@ class CasHttpServer:
         port: int = DEFAULT_PORT,
         *,
         token: str | None = None,
+        coord_root: str | Path | None = None,
+        members: str | Path | None = None,
         max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
         max_manifest_bytes: int = _DEFAULT_MAX_MANIFEST_BYTES,
+        max_coord_bytes: int = _DEFAULT_MAX_COORD_BYTES,
         verbose: bool = False,
     ) -> None:
         self.store = CasStore(root)
         self.store.root.mkdir(parents=True, exist_ok=True)
+        # 协调状态（锁表 / 审阅表）默认放在 CAS 根目录下的 coord/；members 可指向仓库的 members.json
+        self.coord_root = Path(coord_root) if coord_root is not None else self.store.root / "coord"
+        self.coord = CoordStore(self.coord_root, members=members)
         self._state = _ServerState(
             store=self.store,
+            coord=self.coord,
             token=token or None,
             max_chunk_bytes=max_chunk_bytes,
             max_manifest_bytes=max_manifest_bytes,
+            max_coord_bytes=max_coord_bytes,
             verbose=verbose,
         )
         self._host = host

@@ -13,6 +13,7 @@ from typing import Any
 
 from zcwt import __version__
 from zcwt.core.cas_http import CasHttpServer
+from zcwt.core.coord import CoordError
 from zcwt.core.kernels import default_kernels, kernel_for
 from zcwt.core.locks import LockError
 from zcwt.core.merge import MergeConflict, MergeError, merge_asset
@@ -20,7 +21,7 @@ from zcwt.core.migrate import MigrationError, import_tree
 from zcwt.core.permissions import PermissionDenied, ROLES
 from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
-from zcwt.core.reviews import ReviewError, ReviewManager
+from zcwt.core.reviews import ReviewError
 from zcwt.core.sync import FetchResult, PullResult, PushResult, SyncError, fetch, gc, pull, push
 from zcwt.core.replay import replay
 from zcwt.drivers import default_drivers
@@ -80,7 +81,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
 
 
 def _cmd_commit(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     if args.type:
         try:
             data = Path(args.file).read_bytes()
@@ -98,7 +99,7 @@ def _cmd_commit(args: argparse.Namespace) -> int:
 
 
 def _cmd_log(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     infos = repo.log(args.asset)
     if not infos:
         print("（暂无提交）")
@@ -109,7 +110,7 @@ def _cmd_log(args: argparse.Namespace) -> int:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     if len(args.revs) == 0:
         rev_a, rev_b = "HEAD~1", "HEAD"
     elif len(args.revs) == 2:
@@ -123,7 +124,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     kind = repo.kind(args.asset, args.rev)
     kernel = kernel_for(repo.read_recipe(args.asset, args.rev), args.kernel) if kind == "recipe" else None
     result = repo.verify(args.asset, args.rev, kernel)
@@ -146,7 +147,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_meta(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     kind = repo.kind(args.asset, args.rev)
     if kind == "content":
         info = repo.read_meta(args.asset, args.rev)
@@ -156,8 +157,19 @@ def _cmd_meta(args: argparse.Namespace) -> int:
     return 0
 
 
+def _repo(args: argparse.Namespace) -> Repo:
+    return Repo(args.repo, coord=getattr(args, "coord", None))
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    repo = _repo(args)
+    size = repo.export_snapshot(args.asset, args.out, args.rev)
+    print(f"已导出 {args.asset}（{size} 字节）→ {args.out}")
+    return 0
+
+
 def _cmd_cas_stats(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     print(json.dumps(repo.cas.stats(), ensure_ascii=False, indent=2))
     return 0
 
@@ -165,10 +177,21 @@ def _cmd_cas_stats(args: argparse.Namespace) -> int:
 def _cmd_cas_serve(args: argparse.Namespace) -> int:
     root = Path(args.root)
     token = args.token or os.environ.get("ZCWT_CAS_TOKEN") or None
-    server = CasHttpServer(root, host=args.host, port=args.port, token=token, verbose=args.verbose)
+    server = CasHttpServer(
+        root,
+        host=args.host,
+        port=args.port,
+        token=token,
+        coord_root=args.coord_root,
+        members=args.members,
+        verbose=args.verbose,
+    )
     server.start()
     auth = "开启" if token else "关闭"
-    print(f"CAS 远端已启动：{server.url}（存储 {root.resolve()}，鉴权{auth}）", flush=True)
+    print(
+        f"CAS 远端已启动：{server.url}（存储 {root.resolve()}，协调 {server.coord_root.resolve()}，鉴权{auth}）",
+        flush=True,
+    )
     try:
         server.wait()
     except KeyboardInterrupt:
@@ -219,7 +242,7 @@ def _cmd_drivers(args: argparse.Namespace) -> int:
 
 
 def _cmd_member(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     if args.member_command == "add":
         members = repo.policy.add_member(repo.actor, args.name, args.role)
         print(f"已登记 {args.name} → {args.role}")
@@ -240,7 +263,7 @@ def _cmd_member(args: argparse.Namespace) -> int:
 
 
 def _cmd_lock(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     if args.lock_command == "acquire":
         lock = repo.lock_asset(args.asset, args.reason or "")
         print(f"已锁定 {lock.asset}（{lock.owner}）")
@@ -259,12 +282,12 @@ def _cmd_lock(args: argparse.Namespace) -> int:
     return 0
 
 
-def _reviews(repo: Repo) -> ReviewManager:
-    return ReviewManager(repo.root / ".zcwt" / "reviews.json", repo.policy)
+def _reviews(repo: Repo) -> Any:
+    return repo.reviews()
 
 
 def _cmd_review(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     manager = _reviews(repo)
     if args.review_command == "open":
         review = manager.open(repo.actor, args.asset, args.rev_from, args.rev_to, args.title or "")
@@ -291,7 +314,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
 
 
 def _cmd_import(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     type_map: dict[str, str] = {}
     for pair in args.map or []:
         if "=" not in pair:
@@ -313,7 +336,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     try:
         outcome = merge_asset(
             repo,
@@ -355,7 +378,7 @@ def _report_transfer(label: str, stats: Any, git_output: str = "") -> None:
 
 
 def _cmd_push(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     result: PushResult = push(
         repo,
         _cas_remote(args),
@@ -368,7 +391,7 @@ def _cmd_push(args: argparse.Namespace) -> int:
 
 
 def _cmd_pull(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     result: PullResult = pull(
         repo,
         _cas_remote(args),
@@ -381,7 +404,7 @@ def _cmd_pull(args: argparse.Namespace) -> int:
 
 
 def _cmd_fetch(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     result: FetchResult = fetch(
         repo,
         _cas_remote(args),
@@ -394,7 +417,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
-    repo = Repo(args.repo)
+    repo = _repo(args)
     result = gc(repo, dry_run=args.dry_run)
     prefix = "gc（dry-run）" if result.dry_run else "gc"
     print(
@@ -416,6 +439,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zcwt", description="ZCWT 命令行")
     parser.add_argument("--version", action="version", version=f"zcwt {__version__}")
     parser.add_argument("-C", "--repo", default=".", help="仓库路径（默认当前目录）")
+    parser.add_argument(
+        "--coord",
+        help="协调服务地址 http://…（锁与审阅跨机共享；默认取环境变量 ZCWT_COORD_REMOTE）",
+    )
     sub = parser.add_subparsers(dest="command")
 
     ir = sub.add_parser("ir", help="配方 IR 工具")
@@ -468,6 +495,12 @@ def build_parser() -> argparse.ArgumentParser:
     meta_p.add_argument("rev", nargs="?", default="HEAD")
     meta_p.set_defaults(func=_cmd_meta)
 
+    export_p = sub.add_parser("export", help="把资产的快照导出为文件（流式校验，校验通过后原子替换）")
+    export_p.add_argument("--asset", required=True)
+    export_p.add_argument("out", metavar="OUT", help="导出到的文件路径")
+    export_p.add_argument("rev", nargs="?", default="HEAD")
+    export_p.set_defaults(func=_cmd_export)
+
     cas_p = sub.add_parser("cas", help="CAS 工具")
     cas_sub = cas_p.add_subparsers(dest="cas_command")
     stats = cas_sub.add_parser("stats", help="CAS 统计")
@@ -477,6 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     serve.add_argument("--port", type=int, default=8787, help="监听端口（默认 8787；0 表示随机空闲端口）")
     serve.add_argument("--token", help="可选 Bearer token（默认取环境变量 ZCWT_CAS_TOKEN）")
+    serve.add_argument("--coord-root", help="协调状态目录（锁表 / 审阅表；默认 <root>/coord）")
+    serve.add_argument("--members", help="服务端权限表（仓库的 members.json；不给则按单用户模式放行）")
     serve.add_argument("--verbose", action="store_true", help="输出访问日志")
     serve.set_defaults(func=_cmd_cas_serve)
 
@@ -588,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         MigrationError,
         MergeError,
         SyncError,
+        CoordError,
         PluginError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)

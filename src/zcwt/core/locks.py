@@ -3,6 +3,8 @@
 """资产独占锁：协作期间防止他人同时修改同一资产。
 
 锁状态保存在本地 .zcwt/locks.json（不入库）：锁是协调状态，不是历史。
+指定协调服务（`Repo(coord=...)` / `--coord` / `ZCWT_COORD_REMOTE`）时，锁表由服务端持有，
+多台机器共享同一份锁；见 coord.py。
 """
 
 from __future__ import annotations
@@ -11,6 +13,8 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from zcwt.core.cas import _atomic_write
 
 
 class LockError(RuntimeError):
@@ -23,6 +27,18 @@ class Lock:
     owner: str
     reason: str = ""
     created: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {"asset": self.asset, "owner": self.owner, "reason": self.reason, "created": self.created}
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "Lock":
+        return cls(
+            asset=str(raw.get("asset", "")),
+            owner=str(raw.get("owner", "")),
+            reason=str(raw.get("reason", "")),
+            created=str(raw.get("created", "")),
+        )
 
 
 def _now() -> str:
@@ -46,7 +62,8 @@ class LockManager:
 
     def _save(self, data: dict[str, dict[str, str]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        _atomic_write(self.path, payload.encode("utf-8"))
 
     @staticmethod
     def _to_lock(asset: str, raw: dict[str, str]) -> Lock:

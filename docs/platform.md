@@ -1,8 +1,9 @@
 # 平台能力（M4 初版）
 
-协作相关的四块能力：权限、锁、审阅、迁移导入。定位是「本地优先」：
-状态存在本地仓库的 `.zcwt/` 或仓库根的普通文件里，没有服务端依赖；
-后续接入托管服务时，这些文件就是同步的边界。
+协作相关的四块能力：权限、锁、审阅、迁移导入。默认是「本地优先」：
+状态存在本地仓库的 `.zcwt/` 或仓库根的普通文件里，没有服务端依赖。
+锁与审阅可以接入**协调服务**跨机共享（第 6 节）：指定 `--coord` / `ZCWT_COORD_REMOTE` 后，
+客户端读写服务端的同一份锁表与审阅表；未指定时仍是本地文件。
 
 ## 1. 权限（RBAC）
 
@@ -46,7 +47,8 @@
 ## 2. 独占锁
 
 - 实现：`src/zcwt/core/locks.py`（`LockManager`、`Lock`、`LockError`）。
-- 存储：`.zcwt/locks.json`（**不入库**）——锁是协调状态，不是历史。
+- 存储：默认本地 `.zcwt/locks.json`（**不入库**）——锁是协调状态，不是历史；
+  指定协调服务后锁表在服务端 `<coord_root>/locks.json`，多台机器共享（第 6 节）。
 - 规则：
   - 同一资产同一时间只有一个持有人；他人持锁时 `acquire` 抛 `LockError`；
   - 持有人重复加锁会刷新原因与时间；
@@ -58,7 +60,7 @@
 ## 3. 审阅
 
 - 实现：`src/zcwt/core/reviews.py`（`ReviewManager`、`Review`、`ReviewError`）。
-- 存储：`.zcwt/reviews.json`（**不入库**）。
+- 存储：默认本地 `.zcwt/reviews.json`（**不入库**）；指定协调服务后审阅表在服务端，多台机器共享（第 6 节）。
 - 生命周期：`open` → （`comment`…）→ `decide(approved | rejected)`，结束后不可再评论或改判。
 - 字段：`id`（`r-0001` 递增）、`asset`、`from`、`to`、`title`、`author`、
   `status`、`created`、`comments`、`decided_by`、`decision_note`、`decided_at`。
@@ -111,4 +113,83 @@ zcwt review show r-0001
 zcwt import <目录> -m "从旧仓库导入" [--map .xyz=text ...] [--default-type binary]
 ```
 
-当前用户通过 `ZCWT_USER=<name>` 指定（默认 `local`）。
+当前用户通过 `ZCWT_USER=<name>` 指定（默认 `local`）。全局选项 `--coord <http://…>`（或环境变量
+`ZCWT_COORD_REMOTE`）让锁与审阅走协调服务，见第 6 节：
+
+```sh
+zcwt --coord http://127.0.0.1:8787 lock acquire doc --reason "编辑中"
+ZCWT_COORD_REMOTE=http://127.0.0.1:8787 zcwt review list
+```
+
+## 6. 跨机共享：协调服务
+
+锁与审阅是协调状态而不是历史，默认只存在本机 `.zcwt/`。要让多台机器看到同一份锁表与审阅表，
+把 `zcwt cas serve` 当作协调点（与 HTTP CAS 端点同一个进程、同一个端口、同一个 token）：
+
+- 实现：`src/zcwt/core/coord.py`（`CoordRemote`、`RemoteLockManager`、`RemoteReviewManager`、`CoordStore`），
+  路由挂在 `src/zcwt/core/cas_http.py`。
+- 服务端存储：`<coord_root>/locks.json`、`<coord_root>/reviews.json`（默认 `<root>/coord`，可用 `--coord-root` 改）；
+  可选 `<coord_root>/members.json` 或 `--members <仓库的 members.json>` 作为服务端权限表。
+- 客户端开启：全局选项 `--coord http://host:port` 或环境变量 `ZCWT_COORD_REMOTE`；
+  库调用为 `Repo(root, actor=..., coord=url)`。开启后：
+  - `Repo.lock_asset / unlock_asset / locks` 读写服务端锁表，`commit` 前的锁检查也走服务端；
+  - `Repo.reviews()` 返回远端审阅管理器，`merge --review` 的审阅门禁同样读服务端；
+  - 仓库本地不再生成 `.zcwt/locks.json`、`.zcwt/reviews.json`。
+- token：与 CAS 端点共用 `ZCWT_CAS_TOKEN`（服务端 `--token`）。
+
+### 6.1 HTTP 接口
+
+写操作（PUT / DELETE / POST）必须带请求头 `X-ZCWT-Actor: <actor>`（当前操作者）；读操作不需要。
+
+| 方法与路径 | 作用 | 成功 |
+| --- | --- | --- |
+| `GET /v1/locks` | 列出全部锁 | 200 `{"locks": [{"asset", "owner", "reason", "created"}, ...]}` |
+| `GET /v1/locks/<asset>` | 读取某个资产的锁 | 200 锁 JSON / 404 未锁定 |
+| `PUT /v1/locks/<asset>` | 加锁，请求体 `{"reason": "..."}`（可省略） | 201 新建 / 200 同一持有人刷新 |
+| `DELETE /v1/locks/<asset>` | 解锁 | 200 被释放的锁 |
+| `GET /v1/reviews[?status=open\|approved\|rejected]` | 列出审阅 | 200 `{"reviews": [...]}` |
+| `POST /v1/reviews` | 发起审阅 `{"asset", "from", "to", "title"}` | 201 审阅 JSON |
+| `GET /v1/reviews/<id>` | 读取审阅 | 200 审阅 JSON |
+| `POST /v1/reviews/<id>/comments` | 添加评论 `{"body"}` | 200 更新后的审阅 |
+| `POST /v1/reviews/<id>/decisions` | 给出结论 `{"verdict", "note"}` | 200 更新后的审阅 |
+
+错误响应统一为 `{"error": 代码, "message": 说明}`：
+
+| 状态 | `error` | 场景 |
+| --- | --- | --- |
+| 400 | `actor_required` / `invalid_actor` / `invalid_asset` / `invalid_json` / `invalid_request` / `review_invalid` | 缺 `X-ZCWT-Actor`、操作者名称不合法、资产 id 不合法（`..`、含 `/` 等一律拒）、请求体不是 JSON 对象、字段类型不对、审阅字段缺失 / 评论为空 / 结论非法 |
+| 401 | `unauthorized` | 服务端开了 token 而请求未带或带错（响应头 `WWW-Authenticate: Bearer`） |
+| 403 | `forbidden` | 权限不足：无 `lock` 权限、非持有人且无 `unlock.any`、无 `review.*` 权限、审阅人即发起人 |
+| 404 | `lock_not_found` / `review_not_found` / `not_found` | 锁 / 审阅不存在或路径未知 |
+| 405 | `method_not_allowed` | 方法不支持（响应头 `Allow` 列出允许的方法） |
+| 409 | `lock_held` / `review_conflict` | 锁被他人持有；审阅已结束不能再评论 / 改判 |
+| 411 / 413 | `length_required` / `too_large` | 缺少 `Content-Length`，或请求体超过上限（默认 1 MiB） |
+
+### 6.2 语义与并发
+
+- 服务端用一把互斥锁串行化全部锁 / 审阅操作，读改写不会互相覆盖（同一时刻只有一个人能抢到锁、
+  并发发起审阅不会重号）；锁表与审阅表都是先写临时文件再原子替换。
+- 权限两处把关：客户端先用仓库 `members.json`（`Policy`）判定，服务端再按 `--members` 或协调目录下的
+  `members.json` 判定。服务端没有成员表时按单用户模式放行（与本地模式一致）；此时「审阅人不得是发起人」
+  只在客户端校验，多人协作建议给服务端 `--members`。
+- 审阅生命周期与本地一致：`open` → （`comment`…）→ `decide(approved | rejected)`，结束后不可再评论或改判。
+- 客户端错误映射：401 / 连接失败 → `CoordError`；403 → `PermissionDenied`；404 / 409 / 400 → `LockError` / `ReviewError`。
+
+### 6.3 用法
+
+```sh
+# 服务端：CAS 与协调层同一端口（协调目录默认 <root>/coord）
+zcwt cas serve --root /srv/zcwt-cas --port 8787 --token s3cret \
+  --members /srv/zcwt-repo/members.json
+# 客户端（任选其一）
+ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_CAS_TOKEN=s3cret zcwt lock acquire doc --reason "编辑中"
+zcwt --coord http://127.0.0.1:8787 review open --asset doc --title "初审"
+```
+
+### 6.4 限制
+
+- 协调服务是单点：连不上时锁 / 审阅操作直接失败（不会退回本地文件，避免两份状态分叉）；没有离线队列与自动重试。
+- 状态是服务端目录里的两个 JSON 文件，没有备份 / 审计 / 保留期限；审阅 id 在同一协调目录内递增。
+- 没有每用户鉴权：token 是共享的，操作者身份由客户端在 `X-ZCWT-Actor` 里声明（内网 / 小团队场景）。
+- 服务端权限表每次请求重新读取，改 `members.json` 后无需重启服务。
+

@@ -3,6 +3,8 @@
 """审阅：对一个资产的两个版本之间发起审阅请求，评论并给出批准 / 驳回决定。
 
 审阅状态保存在本地 .zcwt/reviews.json（与锁一样属于协调状态，不入库）。
+指定协调服务（`Repo(coord=...)` / `--coord` / `ZCWT_COORD_REMOTE`）时，审阅表由服务端持有，
+多台机器共享同一份审阅；见 coord.py。
 动作权限由 Policy 判定：
 - review.open    contributor 及以上
 - review.comment contributor 及以上
@@ -16,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from zcwt.core.cas import _atomic_write
 from zcwt.core.permissions import Policy
 
 VERDICTS = ("approved", "rejected")
@@ -118,9 +121,8 @@ class ReviewManager:
     def _save(self, reviews: dict[str, dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"version": 1, "reviews": dict(sorted(reviews.items()))}
-        self.path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        _atomic_write(self.path, text.encode("utf-8"))
 
     @staticmethod
     def _next_id(reviews: dict[str, dict]) -> str:

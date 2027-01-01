@@ -52,12 +52,14 @@ class PermissionDenied(RuntimeError):
 class Policy:
     """仓库级成员策略（members.json）。"""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, members_path: str | Path | None = None) -> None:
         self.root = Path(root)
+        # 默认读 <root>/members.json；协调服务端可用 members_path 直接指向仓库里的 members.json
+        self._path = Path(members_path) if members_path is not None else self.root / MEMBERS_FILE
 
     @property
     def path(self) -> Path:
-        return self.root / MEMBERS_FILE
+        return self._path
 
     def exists(self) -> bool:
         return self.path.is_file()
