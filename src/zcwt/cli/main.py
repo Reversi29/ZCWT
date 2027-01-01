@@ -23,6 +23,7 @@ from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewError
 from zcwt.core.sync import FetchResult, PullResult, PushResult, SyncError, fetch, gc, pull, push
+from zcwt.core.web import DEFAULT_PORT as WEB_DEFAULT_PORT, RepoWebServer
 from zcwt.core.replay import replay
 from zcwt.drivers import default_drivers
 from zcwt.ir.validate import ValidationError, validate_document
@@ -199,6 +200,33 @@ def _cmd_cas_serve(args: argparse.Namespace) -> int:
     finally:
         server.stop()
     print("CAS 远端已停止")
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    token = args.token or os.environ.get("ZCWT_CAS_TOKEN") or None
+    server = RepoWebServer(
+        args.repo,
+        host=args.host,
+        port=args.port,
+        token=token,
+        coord=args.coord,
+        verbose=args.verbose,
+    )
+    server.start()
+    auth = "开启" if token else "关闭"
+    coord = server.repo.coord_remote.url if server.repo.coord_remote is not None else "本地"
+    print(
+        f"仓库浏览服务已启动：{server.url}（仓库 {server.repo.root}，协调 {coord}，鉴权{auth}）",
+        flush=True,
+    )
+    try:
+        server.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    print("仓库浏览服务已停止")
     return 0
 
 
@@ -514,6 +542,15 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--members", help="服务端权限表（仓库的 members.json；不给则按单用户模式放行）")
     serve.add_argument("--verbose", action="store_true", help="输出访问日志")
     serve.set_defaults(func=_cmd_cas_serve)
+
+    serve_p = sub.add_parser("serve", help="启动仓库浏览服务（只读 JSON API + 单页网页）")
+    serve_p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    serve_p.add_argument(
+        "--port", type=int, default=WEB_DEFAULT_PORT, help=f"监听端口（默认 {WEB_DEFAULT_PORT}；0 表示随机空闲端口）"
+    )
+    serve_p.add_argument("--token", help="可选 Bearer token（默认取环境变量 ZCWT_CAS_TOKEN）")
+    serve_p.add_argument("--verbose", action="store_true", help="输出访问日志")
+    serve_p.set_defaults(func=_cmd_serve)
 
     kernels_p = sub.add_parser("kernels", help="列出重放内核（内置 + 插件）")
     kernels_p.set_defaults(func=_cmd_kernels)

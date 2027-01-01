@@ -299,9 +299,60 @@ class Repo:
             infos.append(CommitInfo(sha=sha, message=message, asset=asset_id))
         return infos
 
+    def has_rev(self, rev: str) -> bool:
+        """版本是否可解析为一个 commit。"""
+        return _git_ok(self.root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+
     def _require_rev(self, rev: str) -> None:
-        if not _git_ok(self.root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"):
+        if not self.has_rev(rev):
             raise RepoError(f"未知版本：{rev}")
+
+    def has_commits(self) -> bool:
+        """仓库是否已有至少一个提交。"""
+        return self.has_rev("HEAD")
+
+    def head(self) -> str | None:
+        """当前 HEAD 的 commit sha；还没有任何提交时返回 None。"""
+        if not self.has_commits():
+            return None
+        return _git(self.root, "rev-parse", "HEAD").strip()
+
+    def branch(self) -> str | None:
+        """当前分支名；分离头指针或还没有提交时返回 None。"""
+        proc = subprocess.run(
+            ["git", "-C", str(self.root), "symbolic-ref", "--short", "-q", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        name = proc.stdout.strip()
+        return name if proc.returncode == 0 and name else None
+
+    def assets(self, rev: str = "HEAD") -> list[str]:
+        """列出某个版本下存在的资产 id（升序）。
+
+        只认带 recipe.json 或 meta.json 的 assets/<id>/ 目录；还没有任何提交且 rev 为 HEAD 时返回空列表。
+        """
+        if not self.has_rev(rev):
+            if rev == "HEAD":
+                return []
+            raise RepoError(f"未知版本：{rev}")
+        try:
+            out = _git(self.root, "ls-tree", "--name-only", rev, "assets/")
+        except RepoError:
+            return []  # 该版本下还没有 assets/ 目录
+        ids: list[str] = []
+        for line in out.splitlines():
+            name = line.strip().rstrip("/")
+            if not name.startswith("assets/"):
+                continue
+            asset_id = name[len("assets/") :]
+            if "/" in asset_id or not ASSET_ID_RE.match(asset_id):
+                continue
+            if self._has_path(rev, f"assets/{asset_id}/recipe.json") or self._has_path(
+                rev, f"assets/{asset_id}/meta.json"
+            ):
+                ids.append(asset_id)
+        return sorted(ids)
 
     def _has_path(self, rev: str, relpath: str) -> bool:
         return _git_ok(self.root, "cat-file", "-e", f"{rev}:{relpath}")

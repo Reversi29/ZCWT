@@ -12,5 +12,6 @@ ZCWT 平台的设计文档，按阅读顺序排列：
 | [merge.md](./merge.md) | 语义合并（M5）：IR 三路合并、文本行级合并、按类型策略与审阅门禁 |
 | [sync.md](./sync.md) | 远程同步（M6）：CAS 块级 push / pull / fetch、缺块协商、gc；HTTP 端点（M6.6）与协调层（M6.7） |
 | [plugins.md](./plugins.md) | 插件与扩展（M7）：entry points 发现、facet 合并协议、示例插件包、限制 |
+| [web.md](./web.md) | 仓库浏览服务（M8 雏形）：只读 HTTP JSON API、内嵌单页网页、流式下载与校验、token 鉴权、限制 |
 
 文档本身以 CC-BY-SA-4.0 授权，见 `LICENSES/README.md`。

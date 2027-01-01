@@ -6,7 +6,7 @@
 
 ```sh
 make check                                    # SPDX 文件头检查 + 测试
-make demo                                     # 圆柱 + FreeCAD + 论文 + 平台能力 + 语义合并 + 远程同步演示
+make demo                                     # 圆柱 + FreeCAD + 论文 + 平台能力 + 语义合并 + 远程同步 + 浏览服务演示
 make check-freecad                            # FreeCAD 真机冒烟（无 FreeCAD 时跳过）
 python3 -m zcwt.cli types                     # 列出内置类型
 python3 -m zcwt.cli types show paper          # 查看类型详情
@@ -41,11 +41,17 @@ python3 -m zcwt.cli push --cas http://127.0.0.1:8787
 python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--coord-root DIR] [--members members.json]
 ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=bob python3 -m zcwt.cli lock acquire <asset> --reason "编辑中"
 python3 -m zcwt.cli --coord http://127.0.0.1:8787 review list
+
+# 仓库浏览服务（只读 JSON API + 单页网页）：浏览器打开 http://127.0.0.1:8788
+python3 -m zcwt.cli -C <repo> serve [--port 8788] [--token s3cret] [--coord http://127.0.0.1:8787]
+curl http://127.0.0.1:8788/api/assets                     # 资产列表
+curl http://127.0.0.1:8788/api/assets/<id>/diff           # 与上一版语义 diff
+curl -O -J http://127.0.0.1:8788/api/assets/<id>/content  # 流式下载快照
 ```
 
 提交作者取当前用户 `ZCWT_USER`（默认 `local`），邮箱为 `<actor>@zcwt.local`；提交只带 `assets/` 下的改动。
 
-平台能力（含协调服务跨机共享）说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步与 HTTP 端点说明见 `docs/sync.md`，插件说明见 `docs/plugins.md`。
+平台能力（含协调服务跨机共享）说明见 `docs/platform.md`，语义合并说明见 `docs/merge.md`，远程同步与 HTTP 端点说明见 `docs/sync.md`，插件说明见 `docs/plugins.md`，仓库浏览服务说明见 `docs/web.md`。
 
 `pip install -e .` 后可直接用 `zcwt` 命令（等价于 `python3 -m zcwt.cli`）。第三方内核、驱动、facet、类型以 entry points 插件包发布，安装即生效；`ZCWT_PLUGINS=0` 可临时禁用插件加载。
 

@@ -9,6 +9,7 @@ demo:
 	python3 scripts/demo_platform.py
 	python3 scripts/demo_merge.py
 	python3 scripts/demo_sync.py
+	python3 scripts/demo_web.py
 
 spdx:
 	python3 scripts/check_spdx.py
