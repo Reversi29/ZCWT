@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""远程同步演示：push → 克隆 → pull → 改内容再 push（只传缺的块）→ fetch → pull → gc。
+"""远程同步演示：push → 克隆 → pull → 改内容再 push（只传缺的块）→ fetch → pull → gc → HTTP CAS 端点。
 
-Git 远端是裸仓库，CAS 远端是一个本地目录（网络盘 / 挂载点的替身）。
+Git 远端是裸仓库，CAS 远端先是一个本地目录（网络盘 / 挂载点的替身），最后起一个 HTTP CAS 端点演示同一套 push / pull。
 
 用法：python3 scripts/demo_sync.py [工作目录]
 不给目录时在临时目录里演示，结束后清理。
@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from zcwt.core.cas_http import CasHttpServer  # noqa: E402
 from zcwt.core.repo import Repo  # noqa: E402
 from zcwt.core.sync import fetch, gc, oids_at, pull, push, push_cas  # noqa: E402
 from zcwt.drivers.cylinder import CylinderKernel, cylinder_ir  # noqa: E402
@@ -106,6 +107,21 @@ def run(work: Path) -> None:
     )
     again = push_cas(alice, remote, "HEAD")
     _show("再次 push_cas（无变化）", again)
+
+    _step("8. HTTP CAS 端点：同样的 push / pull，远端换成 http:// 地址")
+    server = CasHttpServer(work / "cas-http", port=0).start()
+    try:
+        print(f"端点：{server.url}")
+        result = push(alice, server.url, git=False)
+        _show("push → HTTP", result.stats)
+        carol_dir = work / "carol"
+        subprocess.run(["git", "clone", "-q", str(origin), str(carol_dir)], check=True)
+        carol = Repo(carol_dir, actor="carol")
+        result = pull(carol, server.url, git=False)
+        _show("pull ← HTTP", result.stats)
+        print(f"verify doc：{carol.verify('doc', 'HEAD').ok}")
+    finally:
+        server.stop()
 
 
 def main() -> int:

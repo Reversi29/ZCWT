@@ -9,19 +9,24 @@
 - pull / fetch：对版本引用的每个 blob，本地没有就从远端取清单与缺的块，校验后落盘；
 - gc：删除不被任何 ref 历史引用的 blob 与块。
 
-远端（v0.1）是一个本地目录（网络盘 / 挂载点），布局与本地 CAS 相同，
-由 CasRemote 封装；以后换成 HTTP 端点时上层逻辑不变。
+远端有两种形态，上层逻辑不变：
+- 本地目录（网络盘 / 挂载点），布局与本地 CAS 相同，由 CasRemote 封装；
+- HTTP 端点（http:// 或 https:// 地址），由 cas_http.HttpCasRemote 封装，服务端为 `zcwt cas serve`。
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from zcwt.core.cas import CasStore, CorruptBlobError
 from zcwt.core.repo import Repo, RepoError, _git
+
+if TYPE_CHECKING:  # 运行时按需导入，避免与 cas_http 循环引用
+    from zcwt.core.cas_http import HttpCasRemote
 
 
 class SyncError(RuntimeError):
@@ -110,8 +115,17 @@ class CasRemote:
         return self.store.get_chunk(h)
 
 
-def _as_remote(remote: CasRemote | str | Path) -> CasRemote:
-    return remote if isinstance(remote, CasRemote) else CasRemote(remote)
+def _as_remote(remote: CasRemote | HttpCasRemote | str | Path) -> CasRemote | HttpCasRemote:
+    """把远端描述归一为远端对象：CasRemote 原样、http(s):// 地址转 HttpCasRemote、其余当本地目录。"""
+    if isinstance(remote, CasRemote):
+        return remote
+    from zcwt.core.cas_http import HttpCasRemote, is_http_url
+
+    if isinstance(remote, HttpCasRemote):
+        return remote
+    if isinstance(remote, str) and is_http_url(remote):
+        return HttpCasRemote(remote, token=os.environ.get("ZCWT_CAS_TOKEN") or None)
+    return CasRemote(remote)
 
 
 def _pointers_at(repo: Repo, rev: str) -> dict[str, str]:
@@ -142,7 +156,7 @@ def oids_at(repo: Repo, rev: str = "HEAD") -> list[str]:
 # ---- 块级传输 ----
 
 
-def push_cas(repo: Repo, remote: CasRemote | str | Path, rev: str = "HEAD") -> TransferStats:
+def push_cas(repo: Repo, remote: CasRemote | HttpCasRemote | str | Path, rev: str = "HEAD") -> TransferStats:
     """把版本 rev 引用的所有 blob 推到远端：只上传远端缺的块。"""
     rem = _as_remote(remote)
     wanted: dict[str, str] = {}
@@ -186,7 +200,7 @@ def push_cas(repo: Repo, remote: CasRemote | str | Path, rev: str = "HEAD") -> T
     )
 
 
-def pull_cas(repo: Repo, remote: CasRemote | str | Path, revs: Iterable[str]) -> TransferStats:
+def pull_cas(repo: Repo, remote: CasRemote | HttpCasRemote | str | Path, revs: Iterable[str]) -> TransferStats:
     """把若干版本引用的 blob 补到本地：本地缺的块从远端取，校验后落盘。"""
     rem = _as_remote(remote)
     rem.require_exists()
@@ -325,7 +339,7 @@ def _current_branch(repo: Repo) -> str:
 
 def push(
     repo: Repo,
-    cas_remote: CasRemote | str | Path,
+    cas_remote: CasRemote | HttpCasRemote | str | Path,
     git_remote: str = "origin",
     branch: str | None = None,
     git: bool = True,
@@ -341,7 +355,7 @@ def push(
 
 def pull(
     repo: Repo,
-    cas_remote: CasRemote | str | Path,
+    cas_remote: CasRemote | HttpCasRemote | str | Path,
     git_remote: str = "origin",
     branch: str | None = None,
     git: bool = True,
@@ -365,7 +379,7 @@ def pull(
 
 def fetch(
     repo: Repo,
-    cas_remote: CasRemote | str | Path,
+    cas_remote: CasRemote | HttpCasRemote | str | Path,
     git_remote: str = "origin",
     branch: str | None = None,
     git: bool = True,

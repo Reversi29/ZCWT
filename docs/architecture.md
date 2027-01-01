@@ -83,4 +83,5 @@ ZCWT 是一个基于 Git 的各行业生产资料托管平台。
 | M5 | 语义合并（初版） | IR 三路语义合并 + 文本行级三路合并；按类型 `merge` 策略走 auto / manual（审阅门禁）/ lock；冲突不提交；见 `merge.md` |
 | M6 | CAS 远程同步（初版） | push / pull / fetch 按缺块协商传输快照块（先块后 refs），gc 清理无引用内容；见 `sync.md` |
 | M6.5 | 提交身份 / 范围与内核注册表 | 作者取 actor、提交只带 `assets/`；replay / commit / verify / merge 按配方线索选内核；FreeCAD 真机冒烟脚本 |
+| M6.6 | HTTP CAS 端点 | `zcwt cas serve` 暴露 HTTP 接口（块 / 清单读写、服务端完整性校验、可选 Bearer token），`--cas http://…` 走 HTTP，push / pull / fetch 不变；见 `sync.md` 第 6 节 |
 | M7 | SDK 插件化 | facet 合并协议化（`MergeableFacet` / `merge_auto`）；内核 / 驱动 / facet / 类型经 entry points 发现与加载；`zcwt kernels` / `drivers` 列插件；`[project.scripts]`；见 `plugins.md` |

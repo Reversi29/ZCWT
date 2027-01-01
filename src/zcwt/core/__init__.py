@@ -4,6 +4,7 @@
 
 from zcwt.core.asset import Asset, AssetMeta
 from zcwt.core.cas import BlobRef, CasStore
+from zcwt.core.cas_http import CasHttpServer, HttpCasRemote
 from zcwt.core.kernels import KernelRegistry, KernelRegistryError, default_kernels, kernel_for
 from zcwt.core.merge import MergeConflict, MergeError, MergeOutcome, merge_asset
 from zcwt.core.registry import RegistryError, TypeDescriptor, TypeRegistry, default_registry
@@ -27,11 +28,13 @@ __all__ = [
     "Asset",
     "AssetMeta",
     "BlobRef",
-    "CasStore",
+    "CasHttpServer",
     "CasRemote",
+    "CasStore",
     "CommitInfo",
     "FetchResult",
     "GcStats",
+    "HttpCasRemote",
     "KernelRegistry",
     "KernelRegistryError",
     "MergeConflict",

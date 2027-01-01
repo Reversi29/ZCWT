@@ -4,9 +4,10 @@
 CAS 远端只负责内容层：快照按内容定义分块，块以 sha256 寻址，因此可以只传对方缺的块。
 
 - 实现：`src/zcwt/core/sync.py`（`push` / `pull` / `fetch` / `gc`、`CasRemote`、`TransferStats`、`GcStats`），
-  `src/zcwt/core/cas.py` 增块 / 清单级读写接口。
-- 入口：`zcwt push | pull | fetch [--cas DIR] [--git-remote origin] [--branch B] [--no-git]`，`zcwt gc [--dry-run]`。
-- CAS 远端默认取 `--cas`，否则取环境变量 `ZCWT_CAS_REMOTE`。
+  `src/zcwt/core/cas.py` 增块 / 清单级读写接口，`src/zcwt/core/cas_http.py` 为 HTTP 端点与客户端（见第 6 节）。
+- 入口：`zcwt push | pull | fetch [--cas DIR|URL] [--git-remote origin] [--branch B] [--no-git]`，`zcwt gc [--dry-run]`，
+  `zcwt cas serve --root DIR [--host H] [--port P] [--token T]`。
+- CAS 远端默认取 `--cas`，否则取环境变量 `ZCWT_CAS_REMOTE`；`http://` / `https://` 地址走 HTTP 端点，其余当本地目录。
 
 ## 1. 为什么不用 Git 传快照
 
@@ -49,15 +50,65 @@ Git 里存的是 `recipe.json` / `meta.json` / `snapshot.zcwt`（几十字节的
 
 ## 6. 远端形态
 
-- v0.1：本地目录（网络盘 / 挂载点 / 同步盘），布局与本地 CAS 相同，由 `CasRemote` 封装。
-- 以后：HTTP 端点或对等网络实现同一组方法（`has_chunk` / `get_chunk` / `put_chunk` / `manifest` / `write_manifest`）
+- **本地目录**（网络盘 / 挂载点 / 同步盘）：布局与本地 CAS 相同，由 `CasRemote` 封装。
+- **HTTP 端点**（M6.6，`src/zcwt/core/cas_http.py`）：`zcwt cas serve --root <目录>` 把本地目录暴露为
+  HTTP CAS 远端，客户端由 `HttpCasRemote` 封装；`--cas http://host:port` 或 `ZCWT_CAS_REMOTE=http://...`
+  即走 HTTP，`push` / `pull` / `fetch` 逻辑与本地目录完全一致（`_as_remote` 按 `http(s)://` 前缀分流）。
+- 以后的对等网络实现同一组方法（`has_chunk` / `get_chunk` / `put_chunk` / `manifest` / `write_manifest`）
   即可，上层 `push` / `pull` 逻辑不变；块哈希即校验单元，也便于将来用 tracker / DHT 做对等块交换。
+
+### 6.1 HTTP 接口
+
+服务端基于标准库 `ThreadingHTTPServer`，无第三方依赖。接口（JSON 与原始字节）：
+
+| 方法与路径 | 作用 | 成功 | 说明 |
+| --- | --- | --- | --- |
+| `GET /v1/health` | 探活 | 200 `{"ok": true, "service": "zcwt-cas", "version": "0.1"}` | 不需要 token |
+| `HEAD /v1/blobs/<oid>` | 清单是否存在 | 200 / 404 | `has_blob` |
+| `GET /v1/blobs/<oid>` | 读取清单 | 200 `{"oid", "size", "chunks"}` / 404 | `manifest` |
+| `PUT /v1/blobs/<oid>` | 写入清单 | 201 | 请求体 `{"size": int, "chunks": [h, ...]}`；校验自洽，失败 422 |
+| `HEAD /v1/chunks/<h>` | 块是否存在 | 200 / 404 | `has_chunk` |
+| `GET /v1/chunks/<h>` | 读取块 | 200 原始字节 / 404 | `get_chunk`（客户端再校验 sha256） |
+| `PUT /v1/chunks/<h>` | 写入块 | 201 新建 / 200 已存在 | 请求体为块原始字节，sha256 必须等于 `h`，否则 400 |
+
+错误响应统一为 `{"error": 代码, "message": 说明}`：
+
+| 状态 | `error` | 场景 |
+| --- | --- | --- |
+| 400 | `invalid_hash` / `invalid_manifest` / `invalid_json` / `chunk_mismatch` / `invalid_length` / `incomplete_body` | 哈希不是 64 位小写十六进制（`..` 等路径一律拒）、清单字段不合法、块内容与路径不符 |
+| 401 | `unauthorized` | 服务端开了 token 而请求未带或带错 `Authorization: Bearer <token>` |
+| 404 | `blob_not_found` / `chunk_not_found` / `not_found` | 内容不存在或路径未知 |
+| 405 | `method_not_allowed` | 方法不支持（响应头 `Allow` 列出允许的方法） |
+| 411 / 413 | `length_required` / `too_large` | 缺少 `Content-Length`，或请求体超过上限（块默认 1 MiB、清单默认 16 MiB） |
+| 422 | `manifest_invalid` | 清单与已存内容不自洽：块缺失、块损坏、大小不一致或拼接后 sha256 不等于 oid |
+| 500 | `corrupt_chunk` | 服务端本地块文件损坏 |
+
+服务端完整性约定：**先块后清单**（与 `push` 顺序一致），`PUT` 块时校验 sha256，`PUT` 清单时由
+`CasStore.check_manifest()` 校验块齐全且拼接后长度与 sha256 与 oid 一致才落盘；块与清单都先写临时文件再原子替换，
+并发读不会看到半截内容；同块重复写入幂等（返回 `created: false`）。
+
+鉴权：`zcwt cas serve --token <值>`（或环境变量 `ZCWT_CAS_TOKEN`）开启 Bearer token，客户端读同一个环境变量；
+不带 token 时任何能连上端口的人都能读写（只适合本机 / 内网）。
+
+### 6.2 用法
+
+```sh
+# 服务端（本机或内网）
+zcwt cas serve --root /srv/zcwt-cas --host 0.0.0.0 --port 8787 --token s3cret
+# 客户端
+zcwt push --cas http://127.0.0.1:8787
+ZCWT_CAS_REMOTE=http://127.0.0.1:8787 ZCWT_CAS_TOKEN=s3cret zcwt pull
+```
 
 ## 7. 限制（v0.1）
 
-- 远端只支持本地目录；没有并发控制与配额（同块重复写入是幂等的，清单写入非原子）。
+- 远端有两种形态：本地目录与 HTTP 端点。本地目录没有并发控制与配额；HTTP 端点没有 TLS（需要时放在
+  nginx / Caddy 等反向代理后面）、没有配额 / 限流 / 多用户鉴权（单个共享 token），也没有远程删除与 gc 接口
+  （服务端目录请直接在其文件系统上维护）。
+- HTTP 服务端是单进程多线程的 stdlib 服务器，适合小团队 / 内网；大规模部署应换更前面的网关或对象存储。
+- 每个块整块读入内存（块上限 16 KiB）；清单请求体上限 16 MiB（约对应 1 GB 内容）。大文件流式校验仍是后续项。
 - `pull` 使用 `--ff-only`：分叉时直接报错，需先手工 rebase / merge。
 - 整体校验会把完整内容拼进内存（单文件级内存占用）。
 - 锁（`.zcwt/locks.json`）与审阅（`.zcwt/reviews.json`）仍是本地协调状态，不随 push / pull 同步；
   跨机共享留给后续（服务端或可同步元数据分支）。
-- `gc` 不处理进行中的写入（单机本地使用）。
+- `gc` 只清理本地 CAS，不处理进行中的写入（单机本地使用）。

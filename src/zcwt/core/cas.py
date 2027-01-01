@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +31,17 @@ _GEAR = _build_gear()
 
 class CorruptBlobError(RuntimeError):
     """读取时完整性校验失败。"""
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """先写同目录临时文件再原子替换，避免并发读看到写了一半的内容。"""
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 @dataclass(frozen=True)
@@ -127,7 +140,7 @@ class CasStore:
         if path.is_file():
             return False
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        _atomic_write(path, data)
         return True
 
     def get_chunk(self, h: str) -> bytes:
@@ -151,7 +164,32 @@ class CasStore:
         manifest_path = self._blob_path(oid)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest = {"oid": oid, "size": size, "chunks": list(chunks)}
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        _atomic_write(manifest_path, json.dumps(manifest).encode("utf-8"))
+
+    def check_manifest(self, oid: str, size: int, chunks: list[str]) -> str | None:
+        """校验一份清单是否自洽：块齐全且完好、拼接后长度与 sha256 与 oid 一致。
+
+        通过返回 None，否则返回错误说明（不落盘）。HTTP 远端写入清单前用它做完整性把关。
+        """
+        missing = [h for h in chunks if not self.has_chunk(h)]
+        if missing:
+            more = f" 等 {len(missing)} 块" if len(missing) > 5 else ""
+            return f"缺少块：{', '.join(missing[:5])}{more}"
+        digest = hashlib.sha256()
+        total = 0
+        for h in chunks:
+            try:
+                data = self.get_chunk(h)
+            except CorruptBlobError as exc:
+                return f"块 {h} 损坏：{exc}"
+            digest.update(data)
+            total += len(data)
+        if total != size:
+            return f"大小不一致：清单 {size}，块拼接 {total}"
+        actual = digest.hexdigest()
+        if actual != oid:
+            return f"oid 不一致：清单 {oid}，块拼接 {actual}"
+        return None
 
     def all_oids(self) -> list[str]:
         blob_dir = self.root / "blobs"

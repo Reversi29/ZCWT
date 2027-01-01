@@ -31,6 +31,10 @@ python3 -m zcwt.cli push --cas <CAS远端目录> [--branch B]     # 先补 CAS �
 python3 -m zcwt.cli pull --cas <CAS远端目录>                   # 先 git pull --ff-only，再补齐本地缺块
 python3 -m zcwt.cli fetch --cas <CAS远端目录>                  # 只抓取并补齐 FETCH_HEAD 的块，不动工作区
 python3 -m zcwt.cli gc [--dry-run]                             # 清理不被任何 ref 引用的 blob 与块
+
+# HTTP CAS 端点：--cas 也可以是 http:// 地址（鉴权用 --token / ZCWT_CAS_TOKEN）
+python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--token s3cret]
+python3 -m zcwt.cli push --cas http://127.0.0.1:8787
 ```
 
 提交作者取当前用户 `ZCWT_USER`（默认 `local`），邮箱为 `<actor>@zcwt.local`；提交只带 `assets/` 下的改动。

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from zcwt import __version__
+from zcwt.core.cas_http import CasHttpServer
 from zcwt.core.kernels import default_kernels, kernel_for
 from zcwt.core.locks import LockError
 from zcwt.core.merge import MergeConflict, MergeError, merge_asset
@@ -158,6 +159,23 @@ def _cmd_meta(args: argparse.Namespace) -> int:
 def _cmd_cas_stats(args: argparse.Namespace) -> int:
     repo = Repo(args.repo)
     print(json.dumps(repo.cas.stats(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_cas_serve(args: argparse.Namespace) -> int:
+    root = Path(args.root)
+    token = args.token or os.environ.get("ZCWT_CAS_TOKEN") or None
+    server = CasHttpServer(root, host=args.host, port=args.port, token=token, verbose=args.verbose)
+    server.start()
+    auth = "开启" if token else "关闭"
+    print(f"CAS 远端已启动：{server.url}（存储 {root.resolve()}，鉴权{auth}）", flush=True)
+    try:
+        server.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    print("CAS 远端已停止")
     return 0
 
 
@@ -321,7 +339,7 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 def _cas_remote(args: argparse.Namespace) -> str:
     remote = args.cas or os.environ.get("ZCWT_CAS_REMOTE") or ""
     if not remote:
-        raise SyncError("需要指定 CAS 远端：--cas <目录> 或环境变量 ZCWT_CAS_REMOTE")
+        raise SyncError("需要指定 CAS 远端：--cas <目录或 http://地址> 或环境变量 ZCWT_CAS_REMOTE")
     return remote
 
 
@@ -388,7 +406,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
 
 
 def _sync_common(sub_parser: argparse.ArgumentParser, no_git_help: str) -> None:
-    sub_parser.add_argument("--cas", help="CAS 远端目录（默认取环境变量 ZCWT_CAS_REMOTE）")
+    sub_parser.add_argument("--cas", help="CAS 远端：本地目录或 http:// 地址（默认取环境变量 ZCWT_CAS_REMOTE）")
     sub_parser.add_argument("--git-remote", default="origin", help="Git 远端名（默认 origin）")
     sub_parser.add_argument("--branch", help="分支（默认当前分支）")
     sub_parser.add_argument("--no-git", action="store_true", help=no_git_help)
@@ -454,6 +472,13 @@ def build_parser() -> argparse.ArgumentParser:
     cas_sub = cas_p.add_subparsers(dest="cas_command")
     stats = cas_sub.add_parser("stats", help="CAS 统计")
     stats.set_defaults(func=_cmd_cas_stats)
+    serve = cas_sub.add_parser("serve", help="把本地目录作为 CAS 远端以 HTTP 提供")
+    serve.add_argument("--root", required=True, help="远端存储目录（不存在会自动创建）")
+    serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    serve.add_argument("--port", type=int, default=8787, help="监听端口（默认 8787；0 表示随机空闲端口）")
+    serve.add_argument("--token", help="可选 Bearer token（默认取环境变量 ZCWT_CAS_TOKEN）")
+    serve.add_argument("--verbose", action="store_true", help="输出访问日志")
+    serve.set_defaults(func=_cmd_cas_serve)
 
     kernels_p = sub.add_parser("kernels", help="列出重放内核（内置 + 插件）")
     kernels_p.set_defaults(func=_cmd_kernels)
