@@ -6,7 +6,9 @@
 
 读接口（GET / HEAD）：
 
-    GET /                                    内嵌单页网页（不含仓库数据；开启 token 时页面仍可打开）
+    GET /                                    内嵌单页网页（不含仓库数据；开启鉴权时页面仍可打开）
+    GET /api/auth                            鉴权模式（免鉴权）：是否需要令牌、是否启用每用户令牌、默认操作者
+    GET /api/me                              当前身份：操作者、角色、权限、能否写
     GET /api/repo                            仓库概况：名称、分支、HEAD、资产数、协调服务、鉴权要求、默认操作者
     GET /api/types                           类型注册表：id / parent / 生效 mode / facets / merge
     GET /api/assets[?rev=HEAD]               资产列表：id / kind / type / oid / size
@@ -31,18 +33,19 @@
     POST   /api/assets/<id>/recipe           提交配方，JSON {"recipe","message"}
     POST   /api/assets/<id>/merge            合并到 HEAD，JSON {"theirs","message","base","review"}
 
-操作者取请求头 X-ZCWT-Actor（缺省用 --actor / ZCWT_USER / local）；每个写请求按操作者构造
-Repo 并走仓库 RBAC（members.json；没有该文件时单用户放行）。写请求串行执行，避免并发提交
-争用 Git 索引。
-
-token 鉴权（Bearer）：--token / 环境变量 ZCWT_CAS_TOKEN 保护全部 /api/*；--write-token /
-环境变量 ZCWT_WEB_WRITE_TOKEN 单独保护写接口（读接口也接受写令牌）；未设写令牌时写接口
-沿用读令牌。网页本身是静态壳子，收到 401 时在页面上弹出令牌设置栏。
+鉴权（Bearer token，Authorization: Bearer <令牌>）有三种模式：
+- 每用户登录：用户令牌文件（--users / ZCWT_WEB_USERS，缺省 <repo>/.zcwt/users.json 存在时自动启用）。
+  每个用户一枚令牌，令牌绑定操作者：请求的操作者就是令牌的主人，写请求带上别的
+  X-ZCWT-Actor 会被拒绝（403 actor_mismatch）；权限仍按该操作者的 members.json 角色判定。
+- 共享令牌（旧方式）：--token / ZCWT_CAS_TOKEN 保护读，--write-token / ZCWT_WEB_WRITE_TOKEN 保护写
+  （读也接受写令牌；未设写令牌时写沿用读令牌）；操作者取 X-ZCWT-Actor（缺省 --actor / ZCWT_USER / local）。
+- 都没配置：不鉴权，操作者同样取 X-ZCWT-Actor / 默认操作者。
+每用户令牌与共享令牌可以同时配置；网页本身是静态壳子，收到 401 时弹出登录 / 令牌设置栏。
 配置协调服务（coord= / --coord / ZCWT_COORD_REMOTE）时锁与审阅读写服务端共享状态，
 协调服务的 token 仍取 ZCWT_CAS_TOKEN。
 
 错误统一为 {"error": 代码, "message": 说明}（合并冲突另带 conflicts）；状态码：
-400（参数或版本不合法）、401（token）、403（权限不足）、404（资产 / 锁 / 审阅 / 路径不存在）、
+400（参数或版本不合法）、401（token）、403（权限不足 / 令牌与操作者不符）、404（资产 / 锁 / 审阅 / 路径不存在）、
 405（方法不支持）、409（锁被占、审阅冲突、合并冲突 / 失败、没有变更可提交）、
 411（缺少 Content-Length）、413（请求体过大）、422（校验 / 类型 / 内核 / 重放失败）、
 500（仓库或 CAS 读写失败）、502（协调服务不可达）。
@@ -68,10 +71,11 @@ from zcwt.core.coord import ACTOR_HEADER, TOKEN_ENV, CoordError
 from zcwt.core.kernels import KernelRegistryError, kernel_for
 from zcwt.core.locks import LockError
 from zcwt.core.merge import MergeConflict, MergeError, merge_asset
-from zcwt.core.permissions import PermissionDenied
+from zcwt.core.permissions import ACTIONS, PermissionDenied
 from zcwt.core.registry import RegistryError
 from zcwt.core.repo import ASSET_ID_RE, Repo, RepoError
 from zcwt.core.reviews import VERDICTS, ReviewError
+from zcwt.core.users import USERS_ENV, UserStore, UserStoreError
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
@@ -79,6 +83,7 @@ API_VERSION = "0.2"
 DEFAULT_PORT = 8788
 WRITE_TOKEN_ENV = "ZCWT_WEB_WRITE_TOKEN"
 MAX_UPLOAD_BYTES = 64 << 20  # 内容上传请求体默认上限（64 MiB）
+_WRITE_ACTIONS = ("commit", "lock", "unlock.any", "review.open", "review.comment", "review.decide")
 _REVIEW_STATUSES = ("open", "approved", "rejected")
 _REVIEW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MAX_LOG_LIMIT = 200
@@ -111,10 +116,12 @@ button.link{border:none;background:none;padding:0;color:var(--accent);font-weigh
 input,select,textarea{font:inherit;padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text)}
 textarea{width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
 label[hidden]{display:none}
-#settings{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--border)}
+#settings{display:flex;flex-direction:column;gap:8px;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--border)}
 #settings[hidden]{display:none}
+#settings .authrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#settings .authrow[hidden]{display:none}
 #settings label{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted)}
-#settings input{width:200px}
+#settings input{width:240px}
 main{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;max-width:1320px;margin:0 auto;padding:16px 20px}
 @media (max-width:860px){main{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:16px}
@@ -159,12 +166,20 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
   <button id="refresh">刷新</button>
 </header>
 <div id="settings" hidden>
-  <label>读取令牌 <input id="set-token" type="password" placeholder="--token / ZCWT_CAS_TOKEN" autocomplete="off"></label>
-  <label>写入令牌 <input id="set-write-token" type="password" placeholder="--write-token / ZCWT_WEB_WRITE_TOKEN" autocomplete="off"></label>
-  <label>操作者 <input id="set-actor" placeholder="--actor / ZCWT_USER（缺省 local）" autocomplete="off"></label>
-  <button id="set-save">保存</button>
+  <div id="settings-login" class="authrow" hidden>
+    <label>访问令牌 <input id="login-token" type="password" placeholder="zcwt user add 生成的个人令牌" autocomplete="off"></label>
+    <button id="login-btn">登录</button>
+    <button id="logout-btn" hidden>退出登录</button>
+    <span id="login-note" class="muted"></span>
+  </div>
+  <div id="settings-shared" class="authrow">
+    <label>读取令牌 <input id="set-token" type="password" placeholder="--token / ZCWT_CAS_TOKEN" autocomplete="off"></label>
+    <label>写入令牌 <input id="set-write-token" type="password" placeholder="--write-token / ZCWT_WEB_WRITE_TOKEN" autocomplete="off"></label>
+    <label>操作者 <input id="set-actor" placeholder="--actor / ZCWT_USER（缺省 local）" autocomplete="off"></label>
+    <button id="set-save">保存</button>
+    <span class="muted">令牌只保存在本机浏览器；写操作优先用写入令牌，没有则用读取令牌。</span>
+  </div>
   <button id="set-close">收起</button>
-  <span class="muted">令牌只保存在本机浏览器；写操作优先用写入令牌，没有则用读取令牌。</span>
 </div>
 <main>
   <div>
@@ -200,6 +215,8 @@ let writeToken = localStorage.getItem(KEYS.write) || "";
 let actor = localStorage.getItem(KEYS.actor) || "";
 let currentAsset = null;
 let currentReview = null;
+let userMode = false;   // 服务端启用了每用户登录令牌（/api/auth 的 user_tokens）
+let me = null;          // /api/me 的当前身份
 
 const $ = (id) => document.getElementById(id);
 
@@ -226,10 +243,19 @@ function showSettings() {
   $("set-write-token").value = writeToken;
   $("set-actor").value = actor;
   $("settings").hidden = false;
+  $("settings-login").hidden = !userMode;
+  $("settings-shared").hidden = userMode;
+  $("settings-toggle").textContent = userMode ? "登录" : "令牌 / 操作者";
+  if (userMode) $("logout-btn").hidden = !me;
 }
 
 function authHeaders(write) {
   const headers = {};
+  if (userMode) {
+    // 每用户登录：只带个人令牌，操作者由服务端按令牌绑定，不再发 X-ZCWT-Actor
+    if (token) headers.Authorization = "Bearer " + token;
+    return headers;
+  }
   const t = write ? (writeToken || token) : (token || writeToken);
   if (t) headers.Authorization = "Bearer " + t;
   if (actor) headers["X-ZCWT-Actor"] = actor;
@@ -252,6 +278,7 @@ async function api(path, opts) {
   try { resp = await fetch(path, init); } catch (err) { throw new Error("网络错误：" + err.message); }
   if (resp.status === 401) {
     showSettings();
+    if (userMode) throw new Error("未登录或登录已失效（401），请用个人访问令牌登录");
     throw new Error(write ? "需要写入令牌（401），请在设置里填写" : "需要访问令牌（401），请在设置里填写");
   }
   let data = null;
@@ -267,6 +294,39 @@ async function api(path, opts) {
 
 function showError(out, err) { out.replaceChildren(el("p", { class: "err" }, err.message || String(err))); }
 
+function describeMe(m) {
+  if (!m) return "未登录";
+  const role = m.role || (m.single_user ? "单用户" : "未登记");
+  return "登录为 " + m.actor + " · " + role + (m.kind === "shared" ? " · 共享令牌" : "") + (m.can_write ? "" : " · 只读");
+}
+
+async function loadAuth() {
+  try {
+    const data = await api("/api/auth");
+    userMode = !!data.user_tokens;
+    $("settings-toggle").textContent = userMode ? "登录" : "令牌 / 操作者";
+    if (userMode && !token) {
+      $("login-note").textContent = "用 zcwt user add 生成的个人访问令牌登录；操作者与令牌绑定。";
+      showSettings();
+    }
+  } catch (err) { /* 没有 /api/auth 时按共享令牌模式处理 */ }
+}
+
+async function loadMe() {
+  me = null;
+  if (!userMode) return;
+  try {
+    const data = await api("/api/me");
+    me = data;
+    $("login-note").textContent = describeMe(data) + "；令牌只保存在本机浏览器";
+    $("logout-btn").hidden = false;
+    $("login-token").value = "";
+  } catch (err) {
+    $("login-note").textContent = err.message;
+    $("logout-btn").hidden = true;
+  }
+}
+
 async function loadInfo() {
   try {
     const info = await api("/api/repo");
@@ -274,12 +334,20 @@ async function loadInfo() {
     $("branch").textContent = info.branch || "(分离头指针)";
     $("head").textContent = info.head ? info.head.slice(0, 12) : "(无提交)";
     $("coord").textContent = info.coord ? "协调服务 " + info.coord : "本地协调状态";
-    $("actor-badge").textContent = "操作者 " + (actor || info.default_actor || "local");
-    const needRead = info.token_required && !token && !writeToken;
-    const needWrite = info.separate_write_token && !writeToken;
-    if (needRead || needWrite) showSettings();
+    if (userMode) {
+      $("actor-badge").textContent = describeMe(me);
+    } else {
+      $("actor-badge").textContent = "操作者 " + (actor || info.default_actor || "local");
+      const needRead = info.token_required && !token && !writeToken;
+      const needWrite = info.separate_write_token && !writeToken;
+      if (needRead || needWrite) showSettings();
+    }
   } catch (err) {
-    $("repo-name").textContent = err.message;
+    if (err.status === 401) {
+      if (userMode) $("actor-badge").textContent = "未登录";
+    } else {
+      $("repo-name").textContent = err.message;
+    }
   }
 }
 
@@ -638,7 +706,8 @@ async function decideReview(id, verdict, note, out) {
   } catch (err) { showError(out, err); }
 }
 
-function refreshAll() {
+async function refreshAll() {
+  if (userMode) await loadMe();
   loadInfo();
   loadAssets();
   loadLocks();
@@ -663,10 +732,33 @@ $("set-save").addEventListener("click", () => {
   loadTypes();
   refreshAll();
 });
+$("login-btn").addEventListener("click", () => {
+  token = $("login-token").value.trim();
+  store(KEYS.token, token);
+  if (!token) { $("login-note").textContent = "请输入访问令牌"; return; }
+  $("settings").hidden = true;
+  loadTypes();
+  refreshAll();
+});
+$("logout-btn").addEventListener("click", () => {
+  token = "";
+  store(KEYS.token, "");
+  me = null;
+  $("actor-badge").textContent = "未登录";
+  $("login-token").value = "";
+  $("login-note").textContent = "已退出登录";
+  $("logout-btn").hidden = true;
+  refreshAll();
+});
+$("login-token").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("login-btn").click(); });
 $("sub-kind").addEventListener("change", syncSubmitKind);
 $("sub-submit").addEventListener("click", submitAsset);
-loadTypes();
-refreshAll();
+
+(async function boot() {
+  await loadAuth();
+  loadTypes();
+  refreshAll();
+})();
 </script>
 </body>
 </html>
@@ -682,10 +774,21 @@ class _WebState:
     coord: str | None
     token: str | None
     write_token: str | None
+    users: UserStore | None
     actor: str
     max_upload_bytes: int
     verbose: bool
     write_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass(frozen=True)
+class _Cred:
+    """请求凭证的解析结果。kind：open（未设鉴权）/ none（未带）/ invalid / shared / user。"""
+
+    kind: str
+    actor: str | None = None  # 用户令牌绑定的操作者
+    can_read: bool = False
+    can_write: bool = False
 
 
 def _brief(repo: Repo, asset_id: str, rev: str) -> dict[str, Any]:
@@ -711,6 +814,25 @@ def _pointer(repo: Repo, asset_id: str, rev: str) -> dict[str, Any]:
         "oid": raw.get("oid"),
         "size": int(raw.get("size") or 0),
     }
+
+
+def _load_users(root: Path, users: str | Path | UserStore | None) -> UserStore | None:
+    """确定每用户令牌存储：显式传入的用户文件 / UserStore，或 <root>/.zcwt/users.json 存在时自动启用。"""
+    if isinstance(users, UserStore):
+        store = users
+    elif users is None:
+        candidate = UserStore.default(root)
+        if not candidate.path.is_file():
+            return None
+        store = candidate
+    else:
+        path = Path(users)
+        if not path.is_file():
+            raise ValueError(f"用户令牌文件不存在：{path}")
+        store = UserStore(path)
+    if store.error:
+        raise UserStoreError(store.error)
+    return store
 
 
 class _WebHandler(BaseHTTPRequestHandler):
@@ -788,26 +910,51 @@ class _WebHandler(BaseHTTPRequestHandler):
 
     # ---- 鉴权与操作者 ----
 
-    def _token_matches(self, expected: str) -> bool:
+    def _bearer(self) -> str | None:
         scheme, _, value = self.headers.get("Authorization", "").partition(" ")
-        return scheme.lower() == "bearer" and hmac.compare_digest(value.strip(), expected)
+        if scheme.lower() != "bearer":
+            return None
+        token = value.strip()
+        return token or None
 
-    def _authorized(self) -> bool:
-        """读鉴权：配置了读令牌或写令牌时，携带其中任意一个即可。"""
-        candidates = [t for t in (self.state.token, self.state.write_token) if t]
-        if not candidates:
-            return True
-        return any(self._token_matches(t) for t in candidates)
+    def _auth_required(self) -> bool:
+        st = self.state
+        return bool(st.token or st.write_token or st.users is not None)
 
-    def _write_authorized(self) -> bool:
-        """写鉴权：配置了写令牌则必须带写令牌；未配置时沿用读令牌。"""
-        expected = self.state.write_token or self.state.token
-        if not expected:
-            return True
-        return self._token_matches(expected)
+    def _credential(self) -> _Cred:
+        """解析请求凭证：用户令牌 → 绑定操作者；共享令牌 → 沿用旧规则；未设鉴权 → 放行。"""
+        st = self.state
+        if not self._auth_required():
+            return _Cred("open", can_read=True, can_write=True)
+        raw = self._bearer()
+        if raw is None:
+            return _Cred("none")
+        if st.users is not None:
+            name = st.users.resolve(raw)
+            if name is not None:
+                return _Cred("user", actor=name, can_read=True, can_write=True)
+        if st.token and hmac.compare_digest(raw, st.token):
+            # 共享读令牌：未单独设写令牌（或写令牌与读令牌相同）时写操作沿用读令牌
+            write_ok = not st.write_token or st.write_token == st.token
+            return _Cred("shared", can_read=True, can_write=write_ok)
+        if st.write_token and hmac.compare_digest(raw, st.write_token):
+            return _Cred("shared", can_read=True, can_write=True)
+        return _Cred("invalid")
 
     def _actor(self, head_only: bool = False) -> str | None:
-        """请求头 X-ZCWT-Actor 优先，缺省用服务端默认操作者；不合法时已回 400 并返回 None。"""
+        """操作者：用户令牌绑定的人（X-ZCWT-Actor 不得改成别人）；否则请求头 X-ZCWT-Actor → 默认操作者。"""
+        cred = getattr(self, "_cred", None)
+        if cred is not None and cred.kind == "user":
+            claimed = (self.headers.get(ACTOR_HEADER) or "").strip()
+            if claimed and claimed != cred.actor:
+                self._error(
+                    403,
+                    "actor_mismatch",
+                    f"令牌绑定用户 {cred.actor!r}，不能以 {claimed!r} 的身份操作",
+                    head_only=head_only,
+                )
+                return None
+            return cred.actor
         actor = (self.headers.get(ACTOR_HEADER) or "").strip() or self.state.actor
         if len(actor) > _MAX_ACTOR_LEN or any(ord(ch) < 32 for ch in actor):
             self._error(400, "invalid_actor", "操作者名称不合法", head_only=head_only)
@@ -998,21 +1145,30 @@ class _WebHandler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
             return
-        if not self._authorized():
+        if path == "/api/auth":
+            # 鉴权模式说明（不含仓库数据，免鉴权），供网页在登录前渲染登录 / 令牌栏
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            self._json(200, self._auth_fields(), head_only=head_only)
+            return
+        cred = self._credential()
+        self._cred = cred
+        if not cred.can_read:
             self._error(
                 401,
                 "unauthorized",
-                f"需要有效的 Bearer token（{TOKEN_ENV} 或 --token）",
+                f"需要有效的 Bearer 令牌（用户令牌、--token 或 {TOKEN_ENV}）",
                 head_only=head_only,
                 headers={"WWW-Authenticate": "Bearer"},
             )
             return
         write = method not in ("GET", "HEAD")
-        if write and not self._write_authorized():
+        if write and not cred.can_write:
             self._error(
                 401,
                 "write_unauthorized",
-                f"写操作需要写入令牌（{WRITE_TOKEN_ENV} 或 --write-token）",
+                f"写操作需要可写的令牌（用户令牌或写入令牌，{WRITE_TOKEN_ENV} / --write-token）",
                 head_only=head_only,
                 headers={"WWW-Authenticate": "Bearer"},
             )
@@ -1030,6 +1186,11 @@ class _WebHandler(BaseHTTPRequestHandler):
                 self._method_not_allowed("GET, HEAD", head_only=head_only)
                 return
             self._info(head_only)
+        elif path == "/api/me":
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            self._me(head_only)
         elif path == "/api/types":
             if method not in ("GET", "HEAD"):
                 self._method_not_allowed("GET, HEAD", head_only=head_only)
@@ -1045,6 +1206,18 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
 
     # ---- 读接口 ----
+
+    def _auth_fields(self) -> dict[str, Any]:
+        st = self.state
+        users = st.users is not None
+        return {
+            "auth_required": bool(st.token or st.write_token or users),
+            "token_required": bool(st.token),
+            "write_token_required": bool(st.write_token or st.token or users),
+            "separate_write_token": bool(st.write_token and st.write_token != st.token),
+            "user_tokens": users,
+            "default_actor": st.actor,
+        }
 
     def _info(self, head_only: bool) -> None:
         repo = self.state.repo
@@ -1062,12 +1235,34 @@ class _WebHandler(BaseHTTPRequestHandler):
                 "head": repo.head(),
                 "assets": count,
                 "coord": repo.coord_remote.url if repo.coord_remote is not None else None,
-                "token_required": bool(self.state.token),
-                "write_token_required": bool(self.state.write_token or self.state.token),
-                "separate_write_token": bool(
-                    self.state.write_token and self.state.write_token != self.state.token
-                ),
-                "default_actor": self.state.actor,
+                **self._auth_fields(),
+            },
+            head_only=head_only,
+        )
+
+    def _me(self, head_only: bool) -> None:
+        """当前身份：令牌绑定的人（用户令牌）或 X-ZCWT-Actor / 默认操作者（共享令牌 / 未鉴权）。"""
+        cred = self._cred
+        if cred.kind == "user":
+            actor = cred.actor or ""
+        else:
+            actor = (self.headers.get(ACTOR_HEADER) or "").strip() or self.state.actor
+            if len(actor) > _MAX_ACTOR_LEN or any(ord(ch) < 32 for ch in actor):
+                self._error(400, "invalid_actor", "操作者名称不合法", head_only=head_only)
+                return
+        policy = self.state.repo.policy
+        single_user = not policy.exists()
+        permissions = policy.permissions(actor)
+        can_write = cred.can_write and any(action in permissions for action in _WRITE_ACTIONS)
+        self._json(
+            200,
+            {
+                "actor": actor,
+                "kind": cred.kind,
+                "role": None if single_user else policy.role_of(actor),
+                "single_user": single_user,
+                "permissions": permissions,
+                "can_write": can_write,
             },
             head_only=head_only,
         )
@@ -1732,6 +1927,7 @@ class RepoWebServer:
         *,
         token: str | None = None,
         write_token: str | None = None,
+        users: str | Path | UserStore | None = None,
         actor: str | None = None,
         coord: str | None = None,
         max_upload_bytes: int = MAX_UPLOAD_BYTES,
@@ -1742,12 +1938,14 @@ class RepoWebServer:
         self.repo = Repo(root, coord=coord)
         coord_url = self.repo.coord_remote.url if self.repo.coord_remote is not None else None
         default_actor = (actor or "").strip() or os.environ.get("ZCWT_USER") or "local"
+        store = _load_users(self.repo.root, users)
         self._state = _WebState(
             repo=self.repo,
             root=self.repo.root,
             coord=coord_url,
             token=token or None,
             write_token=write_token or None,
+            users=store,
             actor=default_actor,
             max_upload_bytes=max_upload_bytes,
             verbose=verbose,
@@ -1763,12 +1961,27 @@ class RepoWebServer:
         return self._state.actor
 
     @property
+    def users_store(self) -> UserStore | None:
+        """每用户令牌存储；未启用时为 None。"""
+        return self._state.users
+
+    @property
+    def user_tokens(self) -> bool:
+        """是否启用每用户登录令牌。"""
+        return self._state.users is not None
+
+    @property
+    def auth_required(self) -> bool:
+        """是否需要凭证（用户令牌或共享令牌任意一种）。"""
+        return bool(self._state.token or self._state.write_token or self._state.users is not None)
+
+    @property
     def token_required(self) -> bool:
         return bool(self._state.token)
 
     @property
     def write_token_required(self) -> bool:
-        return bool(self._state.write_token or self._state.token)
+        return bool(self._state.write_token or self._state.token or self._state.users is not None)
 
     def _build(self) -> ThreadingHTTPServer:
         handler = functools.partial(_WebHandler, state=self._state)

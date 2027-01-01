@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 
 ROLES = ("viewer", "contributor", "maintainer", "owner")
+ACTIONS = ("read", "commit", "lock", "unlock.any", "review.open", "review.comment", "review.decide", "admin")
 MEMBERS_FILE = "members.json"
 
 _ROLE_ACTIONS: dict[str, frozenset[str]] = {
@@ -78,6 +79,10 @@ class Policy:
 
     def role_of(self, actor: str) -> str | None:
         return self.members().get(actor)
+
+    def permissions(self, actor: str) -> list[str]:
+        """该操作者允许的全部动作（单用户模式返回全部）。"""
+        return [action for action in ACTIONS if self.allowed(actor, action)]
 
     def allowed(self, actor: str, action: str) -> bool:
         if not self.exists():

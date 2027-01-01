@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
 """仓库服务测试：JSON API（读 + 写）、单页网页、内容流式下载与校验、
-锁 / 审阅（本地与协调服务、不可达降级）、token 与写令牌鉴权、RBAC、方法约束、空仓库与 CLI serve。"""
+锁 / 审阅（本地与协调服务、不可达降级）、token 与写令牌鉴权、每用户登录（令牌绑定操作者）、
+RBAC、方法约束、空仓库与 CLI serve。"""
 
 import hashlib
 import http.client
@@ -22,6 +23,7 @@ import pytest
 from zcwt.core.cas_http import CasHttpServer
 from zcwt.core.kernels import KernelRegistryError
 from zcwt.core.repo import Repo, RepoError
+from zcwt.core.users import UserStore, UserStoreError
 from zcwt.core.web import RepoWebServer
 from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, cylinder_ir
 from zcwt.sdk.driver import DriverError
@@ -126,6 +128,8 @@ def test_page_served(web):
     html = body.decode("utf-8")
     assert "ZCWT 仓库" in html and "/api/assets" in html and "/api/locks" in html and "/api/reviews" in html
     assert "set-write-token" in html and "X-ZCWT-Actor" in html
+    # 每用户登录界面与接口
+    assert "login-token" in html and "/api/auth" in html and "/api/me" in html and "logout-btn" in html
 
     status, body, headers = _raw(web, "HEAD", "/")
     assert status == 200 and body == b""
@@ -155,6 +159,8 @@ def test_repo_info(web, repo):
     assert info["token_required"] is False
     assert info["write_token_required"] is False
     assert info["separate_write_token"] is False
+    assert info["auth_required"] is False
+    assert info["user_tokens"] is False
     assert info["default_actor"] == web.actor
 
 
@@ -499,6 +505,8 @@ def test_token_auth(repo):
         ("DELETE", "/api/assets/cyl-001/log", "GET, HEAD"),
         ("PATCH", "/api/assets/cyl-001/verify", "GET, HEAD"),
         ("POST", "/api/repo", "GET, HEAD"),
+        ("POST", "/api/me", "GET, HEAD"),
+        ("POST", "/api/auth", "GET, HEAD"),
         ("POST", "/api/types", "GET, HEAD"),
         ("DELETE", "/api/locks", "GET, HEAD"),
         ("POST", "/api/locks/cyl-001", "GET, HEAD, PUT, DELETE"),
@@ -521,6 +529,8 @@ def test_method_not_allowed(web, method, path, allow):
 
 def test_head_requests(web):
     paths = (
+        "/api/auth",
+        "/api/me",
         "/api/repo",
         "/api/types",
         "/api/assets",
@@ -579,7 +589,7 @@ def test_rejects_non_repo_dir(workdir):
 
 def _spawn_serve(*args: str) -> tuple[subprocess.Popen, str]:
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
-    for key in ("ZCWT_USER", "ZCWT_COORD_REMOTE", "ZCWT_CAS_REMOTE", "ZCWT_CAS_TOKEN", "ZCWT_WEB_WRITE_TOKEN"):
+    for key in ("ZCWT_USER", "ZCWT_COORD_REMOTE", "ZCWT_CAS_REMOTE", "ZCWT_CAS_TOKEN", "ZCWT_WEB_WRITE_TOKEN", "ZCWT_WEB_USERS"):
         env.pop(key, None)
     proc = subprocess.Popen(
         [sys.executable, "-m", "zcwt.cli", *args],
@@ -1158,3 +1168,284 @@ def test_write_token_auth(repo):
         assert status == 200
     finally:
         srv.stop()
+
+
+# ---- 每用户登录（令牌绑定操作者） ----
+
+
+def _login_users(repo):
+    """建立成员策略与每用户令牌：alice owner、bob maintainer、carol contributor、dave viewer。"""
+    _write_members(repo)
+    store = UserStore.default(repo.root)
+    return store, {name: store.add(name) for name in ("alice", "bob", "carol", "dave")}
+
+
+def _auth(token: str, actor: str | None = None) -> dict[str, str]:
+    headers = {"Authorization": "Bearer " + token}
+    if actor is not None:
+        headers["X-ZCWT-Actor"] = actor
+    return headers
+
+
+def test_user_login_auth(repo):
+    store, tokens = _login_users(repo)
+    srv = RepoWebServer(repo.root, port=0, users=store).start()
+    try:
+        # /api/auth 免鉴权，只说明鉴权模式
+        status, auth, _ = _call(srv, "/api/auth")
+        assert status == 200
+        assert auth == {
+            "auth_required": True,
+            "token_required": False,
+            "write_token_required": True,
+            "separate_write_token": False,
+            "user_tokens": True,
+            "default_actor": srv.actor,
+        }
+
+        # 没带 / 带错令牌 → 401
+        status, err, headers = _call(srv, "/api/repo")
+        assert status == 401 and err["error"] == "unauthorized"
+        assert headers.get("WWW-Authenticate") == "Bearer"
+        status, err, _ = _call(srv, "/api/me", headers=_auth("nope"))
+        assert status == 401 and err["error"] == "unauthorized"
+        status, err, _ = _call(srv, "/api/repo", headers=_auth(tokens["alice"] + "x"))
+        assert status == 401 and err["error"] == "unauthorized"
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {})
+        assert status == 401 and err["error"] == "unauthorized"
+
+        # /api/me：身份即令牌绑定的用户，角色与权限来自 members.json
+        status, me, _ = _call(srv, "/api/me", headers=_auth(tokens["alice"]))
+        assert status == 200
+        assert (me["actor"], me["kind"], me["role"], me["single_user"]) == ("alice", "user", "owner", False)
+        assert me["can_write"] is True
+        assert set(me["permissions"]) == {
+            "read",
+            "commit",
+            "lock",
+            "unlock.any",
+            "review.open",
+            "review.comment",
+            "review.decide",
+            "admin",
+        }
+        status, me, _ = _call(srv, "/api/me", headers=_auth(tokens["dave"]))
+        assert (me["actor"], me["role"], me["can_write"], me["permissions"]) == ("dave", "viewer", False, ["read"])
+        status, me, _ = _call(srv, "/api/me", headers=_auth(tokens["carol"]))
+        assert me["role"] == "contributor" and me["can_write"] is True and "review.decide" not in me["permissions"]
+
+        status, info, _ = _call(srv, "/api/repo", headers=_auth(tokens["alice"]))
+        assert status == 200 and info["user_tokens"] is True and info["auth_required"] is True
+        assert info["token_required"] is False and info["write_token_required"] is True
+
+        # 读：viewer 也能读
+        status, data, _ = _call(srv, "/api/assets", headers=_auth(tokens["dave"]))
+        assert status == 200 and len(data["assets"]) == 3
+
+        # 写：操作者由令牌决定（不是默认操作者），锁持有人 = 令牌主人
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {"reason": "改稿"}, headers=_auth(tokens["bob"]))
+        assert status == 200 and data["actor"] == "bob" and data["lock"]["owner"] == "bob"
+
+        # 越权：viewer 不能加锁、不能提交
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {}, headers=_auth(tokens["dave"]))
+        assert status == 403 and err["error"] == "forbidden"
+        status, err, _ = _post_bytes(srv, "/api/assets/paper-001/content?type=text", b"x", headers=_auth(tokens["dave"]))
+        assert status == 403 and err["error"] == "forbidden"
+
+        # 令牌与操作者绑定：冒充别人 → 403 actor_mismatch；与令牌一致则放行
+        status, err, _ = _send_json(
+            srv, "PUT", "/api/locks/cyl-001", {}, headers=_auth(tokens["alice"], "bob")
+        )
+        assert status == 403 and err["error"] == "actor_mismatch"
+        assert "alice" in err["message"] and "bob" in err["message"]
+        status, data, _ = _send_json(
+            srv, "PUT", "/api/locks/cyl-001", {}, headers=_auth(tokens["alice"], "alice")
+        )
+        assert status == 200 and data["actor"] == "alice" and data["lock"]["owner"] == "alice"
+        # 解锁：maintainer 可解他人的锁
+        status, data, _ = _send_json(srv, "DELETE", "/api/locks/cyl-001", headers=_auth(tokens["bob"]))
+        assert status == 200 and data["actor"] == "bob" and data["lock"]["owner"] == "alice"
+
+        # 提交作者是令牌绑定的用户
+        status, data, _ = _post_bytes(
+            srv, "/api/assets/paper-002/content?type=text&message=carol-draft", b"# x\n", headers=_auth(tokens["carol"])
+        )
+        assert status == 201 and data["asset"] == "paper-002"
+        assert _git(repo.root, "log", "-1", "--format=%an") == "carol"
+        assert _git(repo.root, "log", "-1", "--format=%ae") == "carol@zcwt.local"
+
+        # 审阅：发起人 / 评论人 / 结论人都取令牌主人
+        status, data, _ = _send_json(srv, "POST", "/api/reviews", {"asset": "paper-002", "title": "初稿"}, headers=_auth(tokens["alice"]))
+        assert status == 201 and data["review"]["author"] == "alice"
+        rid = data["review"]["id"]
+        status, data, _ = _send_json(srv, "POST", f"/api/reviews/{rid}/comments", {"body": "看过了"}, headers=_auth(tokens["carol"]))
+        assert status == 200 and data["review"]["comments"][0]["author"] == "carol"
+        status, data, _ = _send_json(srv, "POST", f"/api/reviews/{rid}/decisions", {"verdict": "approved"}, headers=_auth(tokens["bob"]))
+        assert status == 200 and data["review"]["status"] == "approved" and data["review"]["decided_by"] == "bob"
+        # 冒充发起人会给别人署名：bob 令牌带 X-ZCWT-Actor alice → 拒绝
+        status, err, _ = _send_json(
+            srv, "POST", f"/api/reviews/{rid}/comments", {"body": "x"}, headers=_auth(tokens["bob"], "alice")
+        )
+        assert status == 403 and err["error"] == "actor_mismatch"
+    finally:
+        srv.stop()
+
+
+def test_user_login_shared_tokens_and_reload(repo):
+    store, tokens = _login_users(repo)
+    srv = RepoWebServer(repo.root, port=0, token="read", write_token="write", users=store, actor="bob").start()
+    try:
+        read_h = _auth("read")
+        write_h = _auth("write")
+
+        # 共享读令牌：可读，但设了独立写令牌时不能写
+        status, info, _ = _call(srv, "/api/repo", headers=read_h)
+        assert status == 200 and info["user_tokens"] is True and info["separate_write_token"] is True
+        status, me, _ = _call(srv, "/api/me", headers=read_h)
+        assert status == 200 and (me["actor"], me["kind"], me["role"]) == ("bob", "shared", "maintainer")
+        assert me["can_write"] is False and "commit" in me["permissions"]
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {}, headers=read_h)
+        assert status == 401 and err["error"] == "write_unauthorized"
+
+        # 共享写令牌：可读可写，操作者取 X-ZCWT-Actor / 默认操作者（旧行为）
+        status, me, _ = _call(srv, "/api/me", headers=write_h)
+        assert status == 200 and (me["actor"], me["kind"], me["can_write"]) == ("bob", "shared", True)
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/cyl-001", {}, headers=_auth("write", "carol"))
+        assert status == 200 and data["lock"]["owner"] == "carol"
+        status, data, _ = _send_json(srv, "DELETE", "/api/locks/cyl-001", headers=write_h)
+        assert status == 200 and data["actor"] == "bob" and data["lock"]["owner"] == "carol"
+
+        # 用户令牌与共享令牌并存：alice 令牌直接写，所有权归 alice
+        status, data, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {}, headers=_auth(tokens["alice"]))
+        assert status == 200 and data["lock"]["owner"] == "alice"
+        status, _, _ = _send_json(srv, "DELETE", "/api/locks/paper-001", headers=write_h)
+
+        # 热重载：另一个实例增删用户 / 轮换令牌，服务无需重启即生效
+        other = UserStore(store.path)
+        erin_token = other.add("erin")  # 不在 members.json → 未登记，按 viewer 只读
+        time.sleep(0.01)
+        status, me, _ = _call(srv, "/api/me", headers=_auth(erin_token))
+        assert status == 200 and (me["actor"], me["role"], me["can_write"]) == ("erin", None, False)
+        other.rotate("erin", "r" * 20)
+        time.sleep(0.01)
+        status, _, _ = _call(srv, "/api/me", headers=_auth(erin_token))
+        assert status == 401
+        status, me, _ = _call(srv, "/api/me", headers=_auth("r" * 20))
+        assert status == 200 and me["actor"] == "erin"
+        other.remove("erin")
+        time.sleep(0.01)
+        status, _, _ = _call(srv, "/api/me", headers=_auth("r" * 20))
+        assert status == 401
+        # 已有用户的令牌不受影响
+        status, me, _ = _call(srv, "/api/me", headers=_auth(tokens["alice"]))
+        assert status == 200 and me["actor"] == "alice"
+    finally:
+        srv.stop()
+
+
+def test_user_login_server_setup(repo, workdir):
+    # 未配 users 且默认位置没有文件：不鉴权，/api/me 为 open 模式
+    srv = RepoWebServer(repo.root, port=0).start()
+    try:
+        status, auth, _ = _call(srv, "/api/auth")
+        assert status == 200 and auth["auth_required"] is False and auth["user_tokens"] is False
+        status, me, _ = _call(srv, "/api/me")
+        assert status == 200 and (me["kind"], me["actor"], me["role"]) == ("open", srv.actor, None)
+        assert me["single_user"] is True and me["can_write"] is True
+        assert me["permissions"] == [
+            "read",
+            "commit",
+            "lock",
+            "unlock.any",
+            "review.open",
+            "review.comment",
+            "review.decide",
+            "admin",
+        ]
+        # 未鉴权时操作者仍取 X-ZCWT-Actor；不合法 → 400
+        status, me, _ = _call(srv, "/api/me", headers={"X-ZCWT-Actor": "dave"})
+        assert status == 200 and me["actor"] == "dave" and me["single_user"] is True
+        status, err, _ = _call(srv, "/api/me", headers={"X-ZCWT-Actor": "a" * 129})
+        assert status == 400 and err["error"] == "invalid_actor"
+    finally:
+        srv.stop()
+
+    # 有 members.json 时 open 模式按角色给权限：viewer 只读
+    _write_members(repo)
+    srv = RepoWebServer(repo.root, port=0).start()
+    try:
+        status, me, _ = _call(srv, "/api/me", headers={"X-ZCWT-Actor": "dave"})
+        assert status == 200 and (me["actor"], me["role"], me["permissions"], me["can_write"]) == (
+            "dave",
+            "viewer",
+            ["read"],
+            False,
+        )
+        status, me, _ = _call(srv, "/api/me")
+        assert status == 200 and me["role"] is None and me["permissions"] == ["read"] and me["can_write"] is False
+    finally:
+        srv.stop()
+
+    # 默认位置（.zcwt/users.json）出现后自动启用每用户登录
+    store = UserStore.default(repo.root)
+    token = store.add("alice")
+    srv = RepoWebServer(repo.root, port=0).start()
+    try:
+        status, auth, _ = _call(srv, "/api/auth")
+        assert status == 200 and auth["user_tokens"] is True and auth["auth_required"] is True
+        status, err, _ = _call(srv, "/api/repo")
+        assert status == 401 and err["error"] == "unauthorized"
+        status, info, _ = _call(srv, "/api/repo", headers=_auth(token))
+        assert status == 200 and info["user_tokens"] is True
+    finally:
+        srv.stop()
+
+    # 显式传入空的 UserStore：启用且全部 401，添加用户后立即可用
+    empty = UserStore(workdir / "empty-users.json")
+    srv = RepoWebServer(repo.root, port=0, users=empty).start()
+    try:
+        status, err, _ = _call(srv, "/api/repo")
+        assert status == 401
+        fresh = empty.add("bob")
+        status, me, _ = _call(srv, "/api/me", headers=_auth(fresh))
+        assert status == 200 and me["actor"] == "bob"
+    finally:
+        srv.stop()
+
+    # 显式路径不存在 / 内容不合法 → 启动失败
+    with pytest.raises(ValueError):
+        RepoWebServer(repo.root, port=0, users=workdir / "missing-users.json")
+    bad = workdir / "bad-users.json"
+    bad.write_text("{oops", encoding="utf-8")
+    with pytest.raises(UserStoreError):
+        RepoWebServer(repo.root, port=0, users=bad)
+
+
+def test_cli_serve_users(repo, workdir):
+    # 默认位置 .zcwt/users.json 存在时无需 --users
+    store = UserStore.default(repo.root)
+    alice = store.add("alice")
+    proc, url = _spawn_serve("-C", str(repo.root), "serve", "--port", "0")
+    try:
+        status, err = _get_json(url + "/api/repo")
+        assert status == 401 and err["error"] == "unauthorized"
+        status, auth = _get_json(url + "/api/auth")
+        assert status == 200 and auth["user_tokens"] is True
+        status, info = _get_json(url + "/api/repo", headers={"Authorization": "Bearer " + alice})
+        assert status == 200 and info["user_tokens"] is True
+        status, me = _get_json(url + "/api/me", headers={"Authorization": "Bearer " + alice})
+        assert status == 200 and me["actor"] == "alice" and me["kind"] == "user"
+    finally:
+        _stop(proc)
+
+    # --users 指定别的令牌文件
+    custom = UserStore(workdir / "custom-users.json")
+    bob = custom.add("bob")
+    proc, url = _spawn_serve("-C", str(repo.root), "serve", "--port", "0", "--users", str(custom.path))
+    try:
+        status, err = _get_json(url + "/api/repo", headers={"Authorization": "Bearer " + alice})
+        assert status == 401 and err["error"] == "unauthorized"
+        status, me = _get_json(url + "/api/me", headers={"Authorization": "Bearer " + bob})
+        assert status == 200 and me["actor"] == "bob"
+    finally:
+        _stop(proc)

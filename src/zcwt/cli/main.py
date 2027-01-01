@@ -23,6 +23,7 @@ from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewError
 from zcwt.core.sync import FetchResult, PullResult, PushResult, SyncError, fetch, gc, pull, push
+from zcwt.core.users import USERS_ENV as WEB_USERS_ENV, UserStore, UserStoreError
 from zcwt.core.web import (
     DEFAULT_PORT as WEB_DEFAULT_PORT,
     MAX_UPLOAD_BYTES as WEB_MAX_UPLOAD_BYTES,
@@ -211,25 +212,33 @@ def _cmd_cas_serve(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("ZCWT_CAS_TOKEN") or None
     write_token = args.write_token or os.environ.get(WEB_WRITE_TOKEN_ENV) or None
+    users = args.users or os.environ.get(WEB_USERS_ENV) or None
     server = RepoWebServer(
         args.repo,
         host=args.host,
         port=args.port,
         token=token,
         write_token=write_token,
+        users=users,
         actor=args.actor,
         coord=args.coord,
         max_upload_bytes=args.max_upload,
         verbose=args.verbose,
     )
     server.start()
-    auth = "开启" if token else "关闭"
-    if write_token:
-        wauth = "独立写令牌" if write_token != token else "与读令牌相同"
-    elif token:
-        wauth = "沿用读令牌"
+    if server.user_tokens:
+        store = server.users_store
+        assert store is not None
+        auth = f"每用户登录（{len(store.names())} 个用户，{store.path}）"
+        wauth = "用户令牌（按成员角色 RBAC）"
     else:
-        wauth = "关闭（写操作无需令牌）"
+        auth = "开启" if token else "关闭"
+        if write_token:
+            wauth = "独立写令牌" if write_token != token else "与读令牌相同"
+        elif token:
+            wauth = "沿用读令牌"
+        else:
+            wauth = "关闭（写操作无需令牌）"
     coord = server.repo.coord_remote.url if server.repo.coord_remote is not None else "本地"
     print(
         f"仓库服务已启动：{server.url}（仓库 {server.repo.root}，协调 {coord}，"
@@ -303,6 +312,50 @@ def _cmd_member(args: argparse.Namespace) -> int:
         return 0
     for name, role in sorted(members.items()):
         print(f"{name:<20} {role}")
+    return 0
+
+
+def _users_store(repo: Repo) -> UserStore:
+    store = UserStore.default(repo.root)
+    if store.error:
+        raise UserStoreError(store.error)
+    return store
+
+
+def _cmd_user(args: argparse.Namespace) -> int:
+    repo = _repo(args)
+    store = _users_store(repo)
+    command = args.user_command or "list"
+    if command == "add":
+        token = store.add(args.name, args.token)
+        if args.role:
+            members = repo.policy.add_member(repo.actor, args.name, args.role)
+            print(f"已登记成员 {args.name} → {args.role}：{json.dumps(members, ensure_ascii=False)}")
+        elif repo.policy.exists() and repo.policy.role_of(args.name) is None:
+            print(f"提示：{args.name} 不在 members.json 中，按 viewer（只读）处理；可用 zcwt member add {args.name} --role <角色> 登记")
+        print(f"已添加用户 {args.name}")
+        print(f"令牌（只显示一次，请妥善保存）：{token}")
+        print(f"令牌文件：{store.path}")
+        return 0
+    if command == "rotate":
+        token = store.rotate(args.name, args.token)
+        print(f"已轮换用户 {args.name} 的令牌（旧令牌立即失效）")
+        print(f"令牌（只显示一次，请妥善保存）：{token}")
+        return 0
+    if command == "remove":
+        store.remove(args.name)
+        print(f"已移除用户 {args.name}（其令牌立即失效）")
+        return 0
+    names = store.names()
+    if not names:
+        print(f"（还没有用户令牌：{store.path} 不存在或为空；用 zcwt user add <名字> 添加）")
+        return 0
+    has_policy = repo.policy.exists()
+    for name in names:
+        role = repo.policy.role_of(name) if has_policy else None
+        label = role if role else ("未登记（只读）" if has_policy else "单用户模式")
+        print(f"{name:<20} {label}")
+    print(f"令牌文件：{store.path}")
     return 0
 
 
@@ -571,6 +624,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_p.add_argument("--actor", help="未带 X-ZCWT-Actor 请求头时的默认操作者（默认取 ZCWT_USER，再缺省 local）")
     serve_p.add_argument(
+        "--users",
+        help=f"每用户登录令牌文件（默认 <repo>/.zcwt/users.json，存在时自动启用；也可用 {WEB_USERS_ENV}）",
+    )
+    serve_p.add_argument(
         "--max-upload",
         type=int,
         default=WEB_MAX_UPLOAD_BYTES,
@@ -601,6 +658,20 @@ def build_parser() -> argparse.ArgumentParser:
     member_rm = member_sub.add_parser("remove", help="移除成员")
     member_rm.add_argument("name")
     member_p.set_defaults(func=_cmd_member)
+
+    user_p = sub.add_parser("user", help="仓库服务登录用户与访问令牌（.zcwt/users.json，令牌与操作者绑定）")
+    user_sub = user_p.add_subparsers(dest="user_command")
+    user_sub.add_parser("list", help="列出登录用户（默认）")
+    user_add = user_sub.add_parser("add", help="添加用户并生成个人访问令牌（明文只显示一次）")
+    user_add.add_argument("name")
+    user_add.add_argument("--token", help="指定令牌（缺省随机生成；至少 16 个可见 ASCII 字符）")
+    user_add.add_argument("--role", choices=list(ROLES), help="同时在 members.json 登记为该角色")
+    user_rotate = user_sub.add_parser("rotate", help="轮换用户的访问令牌（旧令牌立即失效）")
+    user_rotate.add_argument("name")
+    user_rotate.add_argument("--token", help="指定新令牌（缺省随机生成）")
+    user_rm = user_sub.add_parser("remove", help="移除用户（令牌立即失效）")
+    user_rm.add_argument("name")
+    user_p.set_defaults(func=_cmd_user)
 
     lock_p = sub.add_parser("lock", help="资产独占锁")
     lock_sub = lock_p.add_subparsers(dest="lock_command")
@@ -689,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
         SyncError,
         CoordError,
         PluginError,
+        UserStoreError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

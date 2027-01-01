@@ -4,15 +4,18 @@
 资产列表与详情、提交历史、语义 diff、校验结果、快照下载，锁表与审阅表，以及
 加锁 / 解锁、发起审阅、评论、结论、提交内容、提交配方、合并到 HEAD。
 
-- 实现：`src/zcwt/core/web.py`（`RepoWebServer`），基于标准库 `ThreadingHTTPServer`，无第三方依赖。
+- 实现：`src/zcwt/core/web.py`（`RepoWebServer`），基于标准库 `ThreadingHTTPServer`，无第三方依赖；
+  每用户令牌存储见 `src/zcwt/core/users.py`（`UserStore`）。
 - 读接口只接受 `GET` / `HEAD`，写接口接受 `POST` / `PUT` / `DELETE`；写接口都走仓库 RBAC（见第 4 节）。
+- 鉴权支持两种凭证，可同时配置：**每用户登录令牌**（令牌与操作者绑定，见 1.2）与**共享令牌**（`--token` / `--write-token`，见 1.1）。
 - 默认只监听 `127.0.0.1:8788`；对外提供服务时请放在 TLS 反向代理之后。
 - 接口版本 `API_VERSION = "0.2"`（`/api/repo` 的 `version` 字段）。
 
 ## 1. 启动
 
 ```sh
-python3 -m zcwt.cli -C <repo> serve [--host 127.0.0.1] [--port 8788] \
+python3 -m zcwt.cli -C <repo> user add alice --role owner     # 生成个人访问令牌（只显示一次）
+python3 -m zcwt.cli -C <repo> serve [--host 127.0.0.1] [--port 8788] [--users FILE] \
     [--token s3cret] [--write-token w3cret] [--actor alice] [--max-upload 67108864] [--verbose]
 python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与审阅读协调服务
 ```
@@ -20,16 +23,17 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 | 选项 | 环境变量 | 说明 |
 | --- | --- | --- |
 | `--host` / `--port` | — | 监听地址，缺省 `127.0.0.1:8788`；`--port 0` 取随机空闲端口（测试用），启动行打印实际地址 |
-| `--token` | `ZCWT_CAS_TOKEN` | 读取令牌；开启后 `/api/*` 需要 `Authorization: Bearer <token>` |
-| `--write-token` | `ZCWT_WEB_WRITE_TOKEN` | 写入令牌；开启后写接口（POST / PUT / DELETE）必须带它，读接口也接受它 |
-| `--actor` | `ZCWT_USER` | 默认操作者（请求没带 `X-ZCWT-Actor` 时使用）；都没有则为 `local` |
+| `--users` | `ZCWT_WEB_USERS` | 每用户登录令牌文件；缺省 `<repo>/.zcwt/users.json`，该文件存在时自动启用每用户登录 |
+| `--token` | `ZCWT_CAS_TOKEN` | 共享读令牌；开启后 `/api/*` 需要 `Authorization: Bearer <token>` |
+| `--write-token` | `ZCWT_WEB_WRITE_TOKEN` | 共享写令牌；开启后写接口（POST / PUT / DELETE）必须带它，读接口也接受它 |
+| `--actor` | `ZCWT_USER` | 默认操作者（共享令牌 / 未鉴权时请求没带 `X-ZCWT-Actor` 使用）；都没有则为 `local` |
 | `--max-upload` | — | 上传请求体上限（字节），缺省 64 MiB（`MAX_UPLOAD_BYTES`）；小于 1 拒绝启动 |
 | `--coord` | `ZCWT_COORD_REMOTE` | 协调服务地址；协调服务的 token 同样取 `ZCWT_CAS_TOKEN` |
 
-- 仓库路径来自全局 `-C/--repo`；目录不是 ZCWT 仓库时启动失败（`RepoError`）。
-- 启动行会打印：地址、仓库、协调服务、读鉴权（开启 / 关闭）、写鉴权（独立写令牌 / 与读令牌相同 / 沿用读令牌 / 关闭）、默认操作者。
+- 仓库路径来自全局 `-C/--repo`；目录不是 ZCWT 仓库时启动失败（`RepoError`）；`--users` 指向的文件不存在或格式不合法时启动失败。
+- 启动行会打印：地址、仓库、协调服务、读鉴权、写鉴权、默认操作者。启用每用户登录时读鉴权显示 `每用户登录（N 个用户，文件路径）`。
 
-### 1.1 令牌规则
+### 1.1 共享令牌规则（`--token` / `--write-token`）
 
 | 读令牌 `--token` | 写令牌 `--write-token` | 读接口接受 | 写接口接受 |
 | --- | --- | --- | --- |
@@ -39,9 +43,41 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 | 设了 | 设了（不同） | 读令牌或写令牌 | 只有写令牌 |
 | 未设 | 设了 | 读令牌或写令牌 | 只有写令牌 |
 
+- 共享令牌是**共享口令**：操作者由请求头 `X-ZCWT-Actor` 声明（缺省 `--actor` / `ZCWT_USER` / `local`），服务端不校验它与谁对应，只按 `members.json` 的角色判权限。
 - 读鉴权失败：401 `unauthorized`；写鉴权失败：401 `write_unauthorized`；两者都带 `WWW-Authenticate: Bearer`。
-- 令牌比较用 `hmac.compare_digest`；令牌是共享口令，不是每用户登录（见第 6 节）。
-- 网页本身是不含仓库数据的静态壳子：开启令牌后页面照常打开，接口返回 401 时自动弹出设置栏。
+- 令牌比较用 `hmac.compare_digest`。
+
+### 1.2 每用户登录令牌（推荐）
+
+每个用户一枚高熵随机令牌，**令牌绑定操作者**：请求的操作者就是令牌的主人，不能再借 `X-ZCWT-Actor` 换成别人。
+
+- **令牌文件**：`<repo>/.zcwt/users.json`（在 `.gitignore` 里，不入库、不随仓库分发；可用 `--users` / `ZCWT_WEB_USERS` 改路径）：
+
+  ```json
+  {"version": 1, "users": {"alice": {"hash": "sha256:<hex>"}}}
+  ```
+
+  只保存令牌的 SHA-256 摘要，令牌明文只在生成时显示一次；文件权限 0600，原子写。
+- **管理命令**：
+
+  ```sh
+  zcwt -C <repo> user add alice [--token T] [--role owner]   # 添加用户并生成令牌；--role 同时在 members.json 登记角色
+  zcwt -C <repo> user list                                    # 列出用户与角色（未登记 / 单用户模式会有提示）
+  zcwt -C <repo> user rotate alice [--token T]                # 轮换令牌，旧令牌立即失效
+  zcwt -C <repo> user remove alice                            # 移除用户，令牌立即失效
+  ```
+
+  令牌至少 16 个可见 ASCII 字符（缺省 `zcwt_` + `secrets.token_urlsafe(24)`），不能与其他用户重复。不在 `members.json` 的用户按 `viewer`（只读）处理；没有 `members.json` 时是单用户模式，全部放行。
+- **请求**：`Authorization: Bearer <个人令牌>`，读和写用同一枚令牌，权限由该用户在 `members.json` 中的角色决定（`viewer` 只读、`contributor` 可提交 / 加锁 / 发起审阅 / 评论、`maintainer` 可给结论 / 解他人锁、`owner` 另有 `admin`）。
+- **绑定**：带上与令牌主人不同的 `X-ZCWT-Actor` → 403 `actor_mismatch`（`令牌绑定用户 'alice'，不能以 'bob' 的身份操作`）；不带或与令牌一致则放行。
+- **热重载**：增删用户、轮换令牌后无需重启服务，下次请求按文件 mtime 自动生效；文件被改坏时保留上一次成功加载的名单（`/api/*` 不会因此全部 500）。
+- **与共享令牌并存**：配了 `users` 时三条路径都可认证 —— 用户令牌（绑定操作者）、共享令牌（旧规则）、未配置任何凭证时放行。共享只读令牌在设了独立写令牌时仍不能写（401 `write_unauthorized`）；用户令牌总能写（再受 RBAC 约束）。
+- **未鉴权**：`--token`、`--write-token`、`users` 都没有时，`/api/*` 不需要凭证，操作者取 `X-ZCWT-Actor` / 默认操作者（与之前一致）。
+
+### 1.3 鉴权模式接口
+
+- `GET /api/auth`（免鉴权，不含仓库数据）：`auth_required` / `token_required` / `write_token_required` / `separate_write_token` / `user_tokens` / `default_actor`。网页在登录前用它决定显示「登录」还是「令牌 / 操作者」栏。
+- `GET /api/me`（需要有效凭证）：当前操作者、凭证类型（`user` / `shared` / `open`）、角色、权限列表、`can_write`。网页登录后用它显示身份徽章。
 
 ## 2. 接口
 
@@ -50,6 +86,8 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/` | 内嵌单页网页（不含仓库数据） |
+| GET | `/api/auth` | 鉴权模式（免鉴权）：是否需要令牌、是否启用每用户令牌、默认操作者 |
+| GET | `/api/me` | 当前身份：操作者、角色、权限、能否写 |
 | GET | `/api/repo` | 仓库概况：名称、分支、HEAD、资产数、协调服务、鉴权要求、默认操作者 |
 | GET | `/api/types` | 类型注册表：`id` / `parent` / 生效 `mode` / `facets` / `merge` |
 | GET | `/api/assets[?rev=HEAD]` | 资产列表：`id` / `kind` / `type` / `oid` / `size` |
@@ -80,7 +118,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 约定：
 
-- **操作者**：取请求头 `X-ZCWT-Actor`（去首尾空白），没有则用服务端默认操作者；超过 128 字符或含控制字符 → 400 `invalid_actor`。
+- **操作者**：用户令牌 → 令牌绑定的用户（带不同的 `X-ZCWT-Actor` → 403 `actor_mismatch`）；共享令牌或未鉴权 → 请求头 `X-ZCWT-Actor`（去首尾空白），没有则用服务端默认操作者，超过 128 字符或含控制字符 → 400 `invalid_actor`。
   每个写请求按操作者构造 `Repo(root, actor=…, coord=…)`，提交作者、锁持有人、审阅发起人 / 评论人 / 结论人都记为该操作者。
 - **权限**：按 `<repo>/members.json` 的角色检查（`read / commit / lock / unlock.any / review.open / review.comment / review.decide / admin`），
   不足 → 403 `forbidden`；没有 `members.json` 时单用户放行（与 CLI 一致）。
@@ -113,8 +151,9 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   | 400 | `invalid_length` / `incomplete_body` | `Content-Length` 不合法 / 请求体读不满 |
   | 400 | `unknown_rev` | 版本无法解析为 commit |
   | 401 | `unauthorized` | 读接口缺少或错误的令牌 |
-  | 401 | `write_unauthorized` | 写接口缺少或错误的写令牌（带 `WWW-Authenticate: Bearer`） |
+  | 401 | `write_unauthorized` | 写接口缺少可写的令牌（共享只读令牌在设了独立写令牌时） |
   | 403 | `forbidden` | RBAC 权限不足；审阅人不能是发起人本人 |
+  | 403 | `actor_mismatch` | `X-ZCWT-Actor` 与用户令牌绑定的操作者不一致 |
   | 404 | `asset_not_found` | 该版本下没有这个资产（或仓库还没有任何提交） |
   | 404 | `not_found` | 未知路径 |
   | 404 | `blob_not_found` | 快照清单缺失 |
@@ -142,9 +181,35 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   | 502 | `coord_error` | 协调服务不可达（写操作与单条查询） |
 
 - `HEAD` 与 `GET` 同状态码、同响应头，只是不写响应体。
-- 405 的 `Allow` 按路径给出，例如 `/api/assets/<id>/content` 为 `GET, HEAD, POST`，`/api/locks/<asset>` 为 `GET, HEAD, PUT, DELETE`，`/api/reviews` 为 `GET, HEAD, POST`，只读动作与 `/api/types` 为 `GET, HEAD`。
+- 405 的 `Allow` 按路径给出，例如 `/api/assets/<id>/content` 为 `GET, HEAD, POST`，`/api/locks/<asset>` 为 `GET, HEAD, PUT, DELETE`，`/api/reviews` 为 `GET, HEAD, POST`，只读动作与 `/api/auth`、`/api/me`、`/api/types` 为 `GET, HEAD`。
 
 ### 2.4 各接口字段
+
+**`GET /api/auth`**（免鉴权）
+
+```json
+{
+  "auth_required": true, "token_required": false, "write_token_required": true,
+  "separate_write_token": false, "user_tokens": true, "default_actor": "alice"
+}
+```
+
+- `auth_required`：任一凭证（用户令牌 / 共享读令牌 / 共享写令牌）是否必需；`token_required`：是否设了共享读令牌 `--token`；`write_token_required`：写操作是否需要凭证；`separate_write_token`：是否设了与读令牌不同的共享写令牌；`user_tokens`：是否启用每用户登录令牌。
+
+**`GET /api/me`**（需要有效凭证）
+
+```json
+{
+  "actor": "alice", "kind": "user", "role": "owner", "single_user": false,
+  "permissions": ["read", "commit", "lock", "unlock.any", "review.open", "review.comment", "review.decide", "admin"],
+  "can_write": true
+}
+```
+
+- `kind`：`user`（个人令牌，`actor` 即令牌主人）/ `shared`（共享令牌，`actor` 取 `X-ZCWT-Actor` 或默认操作者）/ `open`（服务端未配置任何凭证，操作者取 `X-ZCWT-Actor` 或默认操作者）。
+- `role`：`members.json` 中的角色；单用户模式（没有 `members.json`）为 `null` 且 `single_user: true`；`members.json` 存在但操作者未登记时 `role: null`、权限只有 `read`。
+- `permissions`：按 `Policy` 算出的允许动作（`read / commit / lock / unlock.any / review.open / review.comment / review.decide / admin`）。
+- `can_write`：凭证可写且角色含任一写动作（viewer、共享只读令牌为 `false`）。
 
 **`GET /api/repo`**
 
@@ -153,8 +218,8 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   "service": "zcwt-web", "version": "0.2",
   "repo": "repo", "branch": "develop", "head": "<commit sha 或 null>",
   "assets": 3, "coord": null,
-  "token_required": false, "write_token_required": false, "separate_write_token": false,
-  "default_actor": "alice"
+  "auth_required": false, "token_required": false, "write_token_required": false,
+  "separate_write_token": false, "user_tokens": false, "default_actor": "alice"
 }
 ```
 
@@ -275,9 +340,13 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 `/` 返回内嵌单页（纯 HTML/CSS/JS，无外部资源，支持浅色 / 深色）：
 
-- 顶栏：仓库名、分支、HEAD、协调服务状态、当前操作者、「令牌 / 操作者」设置按钮、「刷新」；
-- 设置栏（默认收起）：读取令牌、写入令牌、操作者，保存到 `localStorage`（键 `zcwt-web-token`、`zcwt-web-write-token`、`zcwt-web-actor`）；
-  读取令牌 / 写入令牌任一为空且服务端要求时，或缺少独立写令牌时自动弹出；说明文字提示写操作优先用写入令牌；
+- 顶栏：仓库名、分支、HEAD、协调服务状态、身份徽章、「令牌 / 操作者」（每用户登录模式下为「登录」）、「刷新」；
+- 鉴权栏（默认收起，按 `/api/auth` 的 `user_tokens` 切换两种形态）：
+  - **每用户登录**（`user_tokens: true`）：访问令牌 + 「登录」/「退出登录」与身份说明。操作者由令牌绑定，页面不再发送 `X-ZCWT-Actor`；
+    令牌存 `localStorage`（键 `zcwt-web-token`），登录后调用 `/api/me` 显示「登录为 alice · owner」或「· 只读」，退出即清掉本机令牌；
+    首次打开或收到 401 自动弹出；共享令牌也可以直接填进登录框（身份显示「共享令牌」）；
+  - **共享令牌**（`user_tokens: false`）：读取令牌、写入令牌、操作者，保存到 `localStorage`（键 `zcwt-web-token`、`zcwt-web-write-token`、`zcwt-web-actor`）；
+    读取令牌 / 写入令牌任一为空且服务端要求时，或缺少独立写令牌时自动弹出；说明文字提示写操作优先用写入令牌；
 - 左栏：
   - 资产列表（id + kind / type / 大小）；
   - 「提交资产」：资产 id、方式（内容文件 / 配方 JSON）、类型下拉（来自 `/api/types`，显示 `id（mode · merge …）`）、提交说明、文件或配方 JSON、「提交」；
@@ -287,20 +356,22 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   - 写操作区：「加锁 / 解锁」（原因可选）、「发起审阅」（from / to / 标题）、「合并到当前 HEAD」（theirs / 审阅 id / 合并说明）、「在左侧提交新版本」（把 id 与方式带到左侧提交面板）；
   - 输出区显示成功信息或服务端错误；合并冲突时额外显示 `conflicts` 的 JSON；
   - 审阅详情面板：状态、资产、范围、发起人、标题、结论、评论列表；`open` 时显示「评论内容」+「发表评论」、「结论说明」+「批准」/「驳回」；
-- 写请求带 `Authorization: Bearer <写入令牌，没有则读取令牌>` 与 `X-ZCWT-Actor: <操作者>`（操作者为空则不带，由服务端用默认操作者）；
-  读请求带 `<读取令牌，没有则写入令牌>`；
+- 每用户登录模式下读写请求都只带 `Authorization: Bearer <个人令牌>`；共享令牌模式下写请求带 `<写入令牌，没有则读取令牌>` 与 `X-ZCWT-Actor: <操作者>`（操作者为空则不带），读请求带 `<读取令牌，没有则写入令牌>`；
 - 所有数据都来自 `/api/*`，页面里不嵌仓库数据；节点用 `textContent` 构造，不拼 HTML。
 - 下载经 `fetch` 取回 `Blob` 再触发保存，大文件会整份进入浏览器内存（脚本直接访问 `/content` 则没有这个限制）。
 - 提交内容时文件以原始请求体上传（`POST /api/assets/<id>/content`），受 `--max-upload` 限制；提交配方为 JSON 文本。
 
 ## 4. 操作者与 RBAC
 
-- 操作者来源优先级：`X-ZCWT-Actor` 请求头 → `--actor` → 环境变量 `ZCWT_USER` → `local`。
+- 操作者来源：
+  - 用户令牌：令牌绑定的用户（`X-ZCWT-Actor` 不同 → 403 `actor_mismatch`）；
+  - 共享令牌 / 未鉴权：`X-ZCWT-Actor` 请求头 → `--actor` → 环境变量 `ZCWT_USER` → `local`。
 - `members.json` 位于仓库根目录，角色 `owner > maintainer > contributor > viewer`，动作映射：
   `read`（viewer+）、`commit` / `lock` / `review.open` / `review.comment`（contributor+）、
   `unlock.any` / `review.decide`（maintainer+）、`admin`（owner）。
 - 没有 `members.json` 时视为单用户仓库，全部放行。
-- 网页上的「操作者」只是声明身份，服务端不校验它与令牌的绑定关系；要限制不同人的权限，请把服务放在可信代理之后并按需分配令牌。
+- 每用户令牌只回答「你是谁」，权限仍由 `members.json` 的角色决定；不在 `members.json` 的用户按 `viewer` 只读。
+- 共享令牌仍是共享口令（可借 `X-ZCWT-Actor` 声明操作者）；要按人追责与限权，请用 `zcwt user add` 给每人发个人令牌，共享令牌只留给只读脚本或临时用途。
 
 ## 5. 协调服务与降级
 
@@ -313,7 +384,10 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 ## 6. 限制
 
 - 写请求串行执行（一把进程内锁）；多进程 / 多实例同时写同一仓库不在支持范围。
-- 单进程 `ThreadingHTTPServer`，无 TLS、无限流；令牌是共享口令，不是每用户登录，也不与 `X-ZCWT-Actor` 绑定。
+- 单进程 `ThreadingHTTPServer`，无 TLS、无限流。
+- 每用户令牌是静态 Bearer 令牌：无密码登录、无会话 / 过期时间、无登录失败限流；令牌明文只保存在用户手里，服务端只存 SHA-256 摘要（令牌须高熵，缺省随机生成）。
+  共享令牌仍是共享口令（不与操作者绑定）；对外提供服务请放在 TLS 反向代理之后，并按需只发个人令牌。
+- `users.json` 与 `members.json` 是两套文件：前者只在本机 `.zcwt/`（不入库），后者入库决定角色；新环境需要重新 `zcwt user add`。
 - 上传内容整份读入内存再交给 `commit_content`（上限由 `--max-upload` 控制，缺省 64 MiB）；下载与校验是流式的。
 - 每次请求都会起 `git` 子进程读仓库；资产列表为整个版本的 `assets/`，没有分页与搜索。
 - 语义 diff 与类型提取仍会把快照整份读入内存（与 CLI 一致）。
@@ -323,8 +397,11 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 ## 7. 测试与演示
 
+- `tests/test_users.py`：`UserStore`（空存储、添加 / 解析、摘要与 0600 权限、拒绝重名 / 短令牌 / 重复令牌 / 非法用户名、轮换与移除、热重载、文件改坏时保留上次快照）与 `zcwt user list/add/rotate/remove` 子命令。
 - `tests/test_web.py`：网页与路由、仓库概况、类型注册表、列表与详情、日志、diff（配方 / 内容 / 基线缺失）、
   校验（内容篡改、内核与驱动失败）、内容下载（多块往返、HEAD、损坏、清单缺失）、
-  锁与审阅（本地、协调服务、不可达降级、写操作 502）、token 与写令牌鉴权、方法约束（405 + `Allow`）、
-  写接口（加锁 / 解锁 / 单条查询、RBAC、审阅流程、提交内容 / 配方、合并各策略与冲突、操作者头、上传上限）、空仓库、CLI `serve`。
-- `scripts/demo_web.py`：起一个临时仓库与仓库服务（带读令牌与写令牌），依次调用读接口与写接口（加锁、提交内容与配方、发起审阅、评论、结论、合并）并打印结果。
+  锁与审阅（本地、协调服务、不可达降级、写操作 502）、共享令牌与写令牌鉴权、每用户登录（`/api/auth`、`/api/me`、绑定操作者、
+  `actor_mismatch`、RBAC 越权、提交作者、审阅人、与共享令牌并存、热重载、自动启用 / 显式路径 / 启动失败）、
+  方法约束（405 + `Allow`）、写接口（加锁 / 解锁 / 单条查询、RBAC、审阅流程、提交内容 / 配方、合并各策略与冲突、操作者头、上传上限）、空仓库、CLI `serve`（含 `--users`）。
+- `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口与写接口
+  （`/api/me` 各角色、共享只读令牌不能写、个人令牌加锁、冒充他人 403、viewer 越权 403、提交内容 / 配方、发起审阅 → 自批被拒 → 评论 → 批准、三路合并、解锁）并打印结果。

@@ -43,16 +43,18 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=bob python3 -m zcwt.cli lock a
 python3 -m zcwt.cli --coord http://127.0.0.1:8787 review list
 
 # 仓库服务（可读可写 JSON API + 单页网页）：浏览器打开 http://127.0.0.1:8788
+# 每用户登录：每人一枚访问令牌（.zcwt/users.json，只存摘要、不入库），令牌绑定操作者；也可用 --token/--write-token 共享令牌
+python3 -m zcwt.cli -C <repo> user add alice --role owner          # 生成个人令牌（只显示一次）；另见 user list / rotate / remove
 python3 -m zcwt.cli -C <repo> serve [--port 8788] [--token s3cret] [--write-token w3cret] [--actor alice] [--coord http://127.0.0.1:8787]
-curl http://127.0.0.1:8788/api/assets                     # 资产列表
-curl http://127.0.0.1:8788/api/assets/<id>/diff           # 与上一版语义 diff
-curl -O -J http://127.0.0.1:8788/api/assets/<id>/content  # 流式下载快照
-# 写操作带写令牌（没有写令牌时沿用读令牌）与操作者头 X-ZCWT-Actor；网页右上角「令牌 / 操作者」可配读取令牌、写入令牌、操作者
-curl -X PUT -H "Authorization: Bearer w3cret" -H "X-ZCWT-Actor: alice" \
-     -d '{"reason":"编辑中"}' http://127.0.0.1:8788/api/locks/<id>        # 加锁
-curl -X POST -H "Authorization: Bearer w3cret" -H "X-ZCWT-Actor: alice" \
+curl -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/me   # 身份 / 角色 / 权限
+curl -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/assets  # 资产列表
+curl -O -J -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/assets/<id>/content  # 流式下载快照
+# 写操作：每用户令牌直接代表令牌主人（带别人的 X-ZCWT-Actor 会被 403 actor_mismatch）；共享令牌才用 X-ZCWT-Actor
+curl -X PUT -H "Authorization: Bearer <alice的个人令牌>" \
+     -d '{"reason":"编辑中"}' http://127.0.0.1:8788/api/locks/<id>        # 加锁（持有人 = alice）
+curl -X POST -H "Authorization: Bearer <alice的个人令牌>" \
      --data-binary @paper.md "http://127.0.0.1:8788/api/assets/paper-001/content?type=text&message=论文修订"  # 提交内容
-curl -X POST -H "Authorization: Bearer w3cret" -H "X-ZCWT-Actor: bob" \
+curl -X POST -H "Authorization: Bearer <bob的个人令牌>" \
      -d '{"asset":"paper-001","title":"修订审阅"}' http://127.0.0.1:8788/api/reviews   # 发起审阅
 ```
 
