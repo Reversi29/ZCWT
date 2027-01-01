@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zcwt.example/spec/ir-0.1.schema.json",
+  "title": "ZCWT 配方 IR v0.1",
+  "type": "object",
+  "required": ["irVersion", "asset", "nodes", "output"],
+  "additionalProperties": false,
+  "properties": {
+    "irVersion": { "const": "0.1" },
+    "asset": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "units": { "type": "string", "enum": ["mm", "cm", "m", "in"] }
+      }
+    },
+    "parameters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "value"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "value": { "type": ["number", "string"] },
+          "unit": { "type": "string" }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "op"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "op": {
+            "type": "string",
+            "pattern": "^([a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*|vendor\\.[A-Za-z0-9_]+\\.[A-Za-z0-9_]+)$"
+          },
+          "inputs": { "type": "array", "items": { "type": "string" } },
+          "params": { "type": "object" },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "hint"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["face", "edge", "vertex"] },
+                "hint": { "type": "object" }
+              }
+            }
+          },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "source": { "type": "string" },
+              "label": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "output": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+      ]
+    },
+    "extensions": { "type": "object" }
+  }
+}
