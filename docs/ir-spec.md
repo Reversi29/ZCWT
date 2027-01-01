@@ -120,7 +120,7 @@ diff 以**节点**为单位，输出结构：
 }
 ```
 
-变更类型：`node.added`、`node.removed`、`param.changed`、`ref.changed`、`vendor.opaque.changed`。
+变更类型：`doc.changed`（文档级字段：irVersion / asset / parameters / output / extensions）、`node.added`、`node.removed`、`node.op.changed`、`inputs.changed`、`param.changed`、`ref.changed`、`vendor.opaque.changed`（方言节点整体比较，只报一条）。
 
 合并：节点 id 相同且改动不冲突时自动合并；同一节点同一参数两侧都改则报冲突，冲突粒度是"节点 + 参数"。
 

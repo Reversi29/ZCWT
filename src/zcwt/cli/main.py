@@ -8,36 +8,148 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from zcwt import __version__
-from zcwt.ir.validate import validate_document
+from zcwt.core.repo import Repo, RepoError
+from zcwt.drivers.cylinder import CylinderKernel
+from zcwt.core.replay import replay
+from zcwt.ir.validate import ValidationError, validate_document
 
 
-def _cmd_ir_validate(path: str) -> int:
+def _load_json(path: str) -> Any:
     try:
-        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        print(f"error: 无法读取 {path}：{exc}", file=sys.stderr)
-        return 2
-    errors = validate_document(doc)
+        raise RepoError(f"无法读取 {path}：{exc}") from exc
+
+
+def _cmd_ir_validate(args: argparse.Namespace) -> int:
+    errors = validate_document(_load_json(args.file))
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
         return 1
-    print(f"ok: {path}")
+    print(f"ok: {args.file}")
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    repo = Repo.init(args.path)
+    print(f"已初始化仓库：{repo.root}")
+    return 0
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    doc = _load_json(args.recipe)
+    result = replay(doc, CylinderKernel())
+    print(f"rebuild_hash: {result.rebuild_hash}")
+    print(f"ok: {result.ok}  degraded: {list(result.degraded)}  unresolved: {list(result.unresolved)}")
+    if args.out:
+        Path(args.out).write_bytes(result.snapshot)
+        print(f"重建结果已写入：{args.out}")
+    return 0 if result.ok else 1
+
+
+def _cmd_commit(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    info = repo.commit_asset(args.asset, _load_json(args.recipe), CylinderKernel(), args.message)
+    print(f"commit: {info.sha[:12]}  asset: {info.asset}")
+    print(f"rebuild_hash: {info.rebuild_hash}")
+    return 0
+
+
+def _cmd_log(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    infos = repo.log(args.asset)
+    if not infos:
+        print("（暂无提交）")
+        return 0
+    for info in infos:
+        print(f"{info.sha[:8]}  {info.message}")
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    if len(args.revs) == 0:
+        rev_a, rev_b = "HEAD~1", "HEAD"
+    elif len(args.revs) == 2:
+        rev_a, rev_b = args.revs
+    else:
+        print("error: diff 需要 0 个或 2 个 REV 参数", file=sys.stderr)
+        return 2
+    result = repo.diff(args.asset, rev_a, rev_b)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    result = repo.verify(args.asset, args.rev, CylinderKernel())
+    print(f"rebuild_hash: {result.rebuild_hash}")
+    print(f"stored_hash : {result.stored_hash}")
+    if result.ok:
+        print("ok: 重放结果与提交一致")
+        return 0
+    if result.unresolved:
+        print(f"drift: unresolved 节点 {list(result.unresolved)}")
+    else:
+        print("drift: 重放结果与提交不一致（配方漂移）")
+    return 1
+
+
+def _cmd_cas_stats(args: argparse.Namespace) -> int:
+    repo = Repo(args.repo)
+    print(json.dumps(repo.cas.stats(), ensure_ascii=False, indent=2))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zcwt", description="ZCWT 命令行")
     parser.add_argument("--version", action="version", version=f"zcwt {__version__}")
+    parser.add_argument("-C", "--repo", default=".", help="仓库路径（默认当前目录）")
     sub = parser.add_subparsers(dest="command")
 
     ir = sub.add_parser("ir", help="配方 IR 工具")
     ir_sub = ir.add_subparsers(dest="ir_command")
     validate = ir_sub.add_parser("validate", help="校验一份 IR 文档")
-    validate.add_argument("file", help="IR 文档路径（JSON）")
-    validate.set_defaults(func=lambda args: _cmd_ir_validate(args.file))
+    validate.add_argument("file")
+    validate.set_defaults(func=_cmd_ir_validate)
+
+    init = sub.add_parser("init", help="初始化仓库")
+    init.add_argument("path", nargs="?", default=".")
+    init.set_defaults(func=_cmd_init)
+
+    replay_p = sub.add_parser("replay", help="用演示内核重放一份配方")
+    replay_p.add_argument("recipe")
+    replay_p.add_argument("--out", help="把重建结果写到文件")
+    replay_p.set_defaults(func=_cmd_replay)
+
+    commit_p = sub.add_parser("commit", help="重放并提交资产")
+    commit_p.add_argument("recipe")
+    commit_p.add_argument("--asset", required=True)
+    commit_p.add_argument("-m", "--message", required=True)
+    commit_p.set_defaults(func=_cmd_commit)
+
+    log_p = sub.add_parser("log", help="查看提交历史")
+    log_p.add_argument("--asset")
+    log_p.set_defaults(func=_cmd_log)
+
+    diff_p = sub.add_parser("diff", help="语义 diff")
+    diff_p.add_argument("--asset", required=True)
+    diff_p.add_argument("revs", nargs="*", metavar="REV")
+    diff_p.set_defaults(func=_cmd_diff)
+
+    verify_p = sub.add_parser("verify", help="重放校验")
+    verify_p.add_argument("--asset", required=True)
+    verify_p.add_argument("rev", nargs="?", default="HEAD")
+    verify_p.set_defaults(func=_cmd_verify)
+
+    cas_p = sub.add_parser("cas", help="CAS 工具")
+    cas_sub = cas_p.add_subparsers(dest="cas_command")
+    stats = cas_sub.add_parser("stats", help="CAS 统计")
+    stats.set_defaults(func=_cmd_cas_stats)
 
     return parser
 
@@ -49,4 +161,8 @@ def main(argv: list[str] | None = None) -> int:
     if func is None:
         parser.print_help()
         return 0
-    return int(func(args))
+    try:
+        return int(func(args))
+    except (RepoError, ValidationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1

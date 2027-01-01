@@ -28,7 +28,7 @@ def test_version():
     assert "zcwt 0.0.1" in result.stdout
 
 
-def test_ir_validate_ok(tmp_path):
+def test_ir_validate_ok(workdir):
     doc = {
         "irVersion": "0.1",
         "asset": {"id": "cyl-001", "units": "mm"},
@@ -38,15 +38,15 @@ def test_ir_validate_ok(tmp_path):
         ],
         "output": "n2",
     }
-    f = tmp_path / "cyl.json"
+    f = workdir / "cyl.json"
     f.write_text(json.dumps(doc), encoding="utf-8")
     result = _run("ir", "validate", str(f))
     assert result.returncode == 0
     assert "ok" in result.stdout
 
 
-def test_ir_validate_bad(tmp_path):
-    f = tmp_path / "bad.json"
+def test_ir_validate_bad(workdir):
+    f = workdir / "bad.json"
     f.write_text(json.dumps({"irVersion": "0.1"}), encoding="utf-8")
     result = _run("ir", "validate", str(f))
     assert result.returncode == 1
