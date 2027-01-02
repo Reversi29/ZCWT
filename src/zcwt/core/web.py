@@ -25,6 +25,9 @@
     GET /api/locks/<asset>                   单个资产的锁（未锁 404）
     GET /api/reviews[?status=…]              审阅表（同上）
     GET /api/reviews/<id>                    单条审阅（含评论与结论）
+    GET /api/queue                           离线队列（只读）：仓库所在机器上 .zcwt/coord-queue.json 的条目
+                                             （待重放 / 失败计数 + 每条摘要；仓库服务自身不启用离线队列，
+                                             重放与清空用 zcwt coord flush / zcwt coord queue clear）
 
 写接口（POST / PUT / DELETE）：
 
@@ -71,7 +74,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from zcwt.core.cas import CorruptBlobError
-from zcwt.core.coord import ACTOR_HEADER, TOKEN_ENV, CoordError
+from zcwt.core.coord import ACTOR_HEADER, TOKEN_ENV, CoordError, OfflineQueue
 from zcwt.core.kernels import KernelRegistryError, kernel_for
 from zcwt.core.locks import LockError
 from zcwt.core.merge import MergeConflict, MergeError, merge_asset
@@ -83,7 +86,7 @@ from zcwt.core.users import USERS_FILE, USERS_ENV, UserStore, UserStoreError, lo
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
-API_VERSION = "0.5"
+API_VERSION = "0.6"
 DEFAULT_PORT = 8788
 WRITE_TOKEN_ENV = "ZCWT_WEB_WRITE_TOKEN"
 MAX_UPLOAD_BYTES = 64 << 20  # 内容上传请求体默认上限（64 MiB）
@@ -270,6 +273,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
     </section>
     <section class="panel"><h2>锁</h2><div id="locks" class="muted">加载中…</div></section>
     <section class="panel"><h2>审阅</h2><div id="reviews" class="muted">加载中…</div></section>
+    <section class="panel"><h2>离线队列</h2><div id="queue" class="muted">加载中…</div></section>
   </div>
   <div>
     <section class="panel" id="detail"><p class="muted">从左侧选择一个资产。</p></section>
@@ -529,6 +533,33 @@ async function loadReviews() {
       box.append(el("div", { class: "row" },
         el("button", { class: "link", onclick: () => selectReview(r.id) }, r.id + " " + r.asset),
         el("span", { class: "meta" }, r.status + " · " + r.author + " · " + r.from + ".." + r.to + (r.title ? " · " + r.title : ""))));
+    }
+  } catch (err) {
+    box.append(el("p", { class: "err" }, err.message));
+  }
+}
+
+async function loadQueue() {
+  const box = $("queue");
+  box.replaceChildren();
+  try {
+    const data = await api("/api/queue");
+    if (data.error) box.append(el("p", { class: "err" }, data.error));
+    const entries = data.entries || [];
+    if (!entries.length) {
+      if (!data.error) box.append(el("p", { class: "muted" }, "（离线队列为空）"));
+      return;
+    }
+    // 队列只读展示：仓库服务不启用离线队列，条目由本机 CLI 写入，重放 / 清空也在本机执行
+    box.append(el("p", { class: "muted" }, "待重放 " + data.pending + " 条 · 失败 " + data.failed +
+      " 条 · 本机执行 zcwt coord flush 重放，zcwt coord queue clear --failed 清除失败条目"));
+    for (const e of entries) {
+      const status = e.status === "pending" ? "待重放" : (e.status === "failed" ? "失败" : e.status);
+      box.append(el("div", { class: "row" },
+        el("span", { class: "name" }, e.id + " · " + e.action),
+        el("span", { class: "meta" }, status + " · " + e.actor + " · " + e.summary +
+          (e.attempts ? " · 尝试 " + e.attempts + " 次" : "")),
+        e.last_error ? el("span", { class: "err" }, e.last_error) : null));
     }
   } catch (err) {
     box.append(el("p", { class: "err" }, err.message));
@@ -1508,6 +1539,7 @@ async function refreshAll() {
   loadAssets();
   loadLocks();
   loadReviews();
+  loadQueue();
 }
 
 $("refresh").addEventListener("click", refreshAll);
@@ -2059,6 +2091,11 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._locks(method, path, head_only)
         elif path == "/api/reviews" or path.startswith("/api/reviews/"):
             self._reviews(method, path, head_only)
+        elif path == "/api/queue":
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            self._queue(head_only)
         else:
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
 
@@ -2660,6 +2697,40 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._error(502, "coord_error", str(exc), head_only=head_only)
             return
         self._json(200, {"source": source, "review": review.to_dict()}, head_only=head_only)
+
+    def _queue(self, head_only: bool) -> None:
+        """离线队列（只读）：读仓库所在机器上的 .zcwt/coord-queue.json。
+
+        仓库服务是多用户共享进程，不启用离线队列（协调服务不可达时写操作直接 502），
+        这里展示的是本机 CLI 写入的队列文件；文件不存在视为空队列，文件损坏时 200 + error。
+        """
+        queue = OfflineQueue(self.state.root / ".zcwt" / "coord-queue.json")
+        try:
+            entries = queue.entries()
+        except CoordError as exc:
+            self._json(
+                200,
+                {"source": "local", "pending": 0, "failed": 0, "entries": [], "error": str(exc)},
+                head_only=head_only,
+            )
+            return
+        items = []
+        for entry in entries:
+            item = entry.to_dict()
+            item["target"] = entry.target()
+            item["summary"] = entry.summary()
+            items.append(item)
+        self._json(
+            200,
+            {
+                "source": "local",
+                "path": ".zcwt/coord-queue.json",
+                "pending": sum(1 for entry in entries if entry.status == "pending"),
+                "failed": sum(1 for entry in entries if entry.status == "failed"),
+                "entries": items,
+            },
+            head_only=head_only,
+        )
 
     # ---- 写接口 ----
 

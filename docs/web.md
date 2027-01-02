@@ -1,7 +1,7 @@
 # 仓库服务（M8 雏形）
 
 把本地仓库以 **HTTP JSON API + 内嵌单页网页** 提供出来，在浏览器或脚本里查看与修改：
-资产列表与详情、提交历史、语义 diff、校验结果、快照下载与内嵌预览（文本、图片、音频、视频、PDF、圆柱 / 长方体配方示意图），锁表与审阅表，以及
+资产列表与详情、提交历史、语义 diff、校验结果、快照下载与内嵌预览（文本、图片、音频、视频、PDF、圆柱 / 长方体配方示意图），锁表与审阅表、离线队列只读视图，以及
 加锁 / 解锁、发起审阅、评论、结论、提交内容、提交配方、合并到 HEAD。
 
 - 实现：`src/zcwt/core/web.py`（`RepoWebServer`），基于标准库 `ThreadingHTTPServer`，无第三方依赖；
@@ -9,7 +9,7 @@
 - 读接口只接受 `GET` / `HEAD`，写接口接受 `POST` / `PUT` / `DELETE`；写接口都走仓库 RBAC（见第 4 节）。
 - 鉴权支持两种凭证，可同时配置：**每用户登录令牌**（令牌与操作者绑定，见 1.2）与**共享令牌**（`--token` / `--write-token`，见 1.1）。
 - 默认只监听 `127.0.0.1:8788`；对外提供服务时请放在 TLS 反向代理之后。
-- 接口版本 `API_VERSION = "0.5"`（`/api/repo` 的 `version` 字段；0.3 新增 `/api/assets/<id>/preview` 与 `/content?inline=1`；0.4 起 `/preview` 增加 `pdf` 模式，`/content?inline=1` 识别 `application/pdf`；0.5 起 `/api/assets` 支持 `q / kind / type / limit / offset` 与分页元数据）。
+- 接口版本 `API_VERSION = "0.6"`（`/api/repo` 的 `version` 字段；0.3 新增 `/api/assets/<id>/preview` 与 `/content?inline=1`；0.4 起 `/preview` 增加 `pdf` 模式，`/content?inline=1` 识别 `application/pdf`；0.5 起 `/api/assets` 支持 `q / kind / type / limit / offset` 与分页元数据；0.6 起新增只读接口 `/api/queue`）。
 
 ## 1. 启动
 
@@ -101,6 +101,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 | GET | `/api/locks/<asset>` | 单个资产的锁（`source`、`lock`；未锁 404 `lock_not_found`） |
 | GET | `/api/reviews[?status=open\|approved\|rejected]` | 审阅表（`source: local \| remote`） |
 | GET | `/api/reviews/<id>` | 单条审阅（`source`、`review`；不存在 404 `review_not_found`） |
+| GET | `/api/queue` | 离线队列（只读，`source: local`）：`path`、`pending` / `failed` 计数与 `entries`（本机 `.zcwt/coord-queue.json` 的条目，见 2.4 与第 5 节） |
 
 `rev` 可以是任何 Git 版本（`HEAD`、`HEAD~2`、提交 sha、分支名）；缺省 `HEAD`。
 
@@ -182,7 +183,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   | 502 | `coord_error` | 协调服务不可达（写操作与单条查询） |
 
 - `HEAD` 与 `GET` 同状态码、同响应头，只是不写响应体。
-- 405 的 `Allow` 按路径给出，例如 `/api/assets/<id>/content` 为 `GET, HEAD, POST`，`/api/locks/<asset>` 为 `GET, HEAD, PUT, DELETE`，`/api/reviews` 为 `GET, HEAD, POST`，只读动作（含 `/preview`、`/log`、`/diff`、`/verify`）与 `/api/auth`、`/api/me`、`/api/types` 为 `GET, HEAD`。
+- 405 的 `Allow` 按路径给出，例如 `/api/assets/<id>/content` 为 `GET, HEAD, POST`，`/api/locks/<asset>` 为 `GET, HEAD, PUT, DELETE`，`/api/reviews` 为 `GET, HEAD, POST`，只读动作（含 `/preview`、`/log`、`/diff`、`/verify`）与 `/api/auth`、`/api/me`、`/api/types`、`/api/queue` 为 `GET, HEAD`。
 
 ### 2.4 各接口字段
 
@@ -341,6 +342,10 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 `id / asset / from / to / title / author / status / created / comments / decided_by / decision_note / decided_at`，
 `comments` 每项为 `{"author", "created", "body"}`。
 
+**`GET /api/queue`** —— `{"source": "local", "path": ".zcwt/coord-queue.json", "pending": 1, "failed": 1, "entries": [...]}`。
+每条条目是 `QueueEntry.to_dict()`（`id / action / actor / params / created / key / status / attempts / last_error / failed_at`）另加 `target`（操作对象：资产 id 或审阅 id）与 `summary`（一行可读摘要，如 `cyl-001（改半径）`）；
+`pending` / `failed` 分别按 `status` 计数。队列文件不存在视为空队列；文件损坏时仍 200，`entries` 为空并附 `error`（如「离线队列文件无法读取 …」）。
+
 **`PUT /api/locks/<asset>`** / **`DELETE /api/locks/<asset>`**
 
 ```json
@@ -402,6 +407,9 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
     - 每页 50 条；下方「上一页 / 下一页」与「第 a–b 条 / 共 N 条」（来自响应的 `offset` / `total` / `has_more`），没有下一页或已在第一页时按钮置灰；没有匹配时显示「（没有匹配的资产）」，无过滤且为空时显示「（暂无资产）」；
   - 「提交资产」：资产 id、方式（内容文件 / 配方 JSON）、类型下拉（来自 `/api/types`，显示 `id（mode · merge …）`）、提交说明、文件或配方 JSON、「提交」；
   - 锁表、审阅表（审阅 id 可点击打开详情）；
+  - **离线队列**（只读，`/api/queue`）：显示待重放 / 失败条数与一行提示（本机执行 `zcwt coord flush` 重放、`zcwt coord queue clear --failed` 清除失败条目），
+    每条列出 `q-0001 · lock.acquire`、状态（待重放 / 失败）、操作者、摘要与尝试次数，失败条目另显示 `last_error`；
+    空队列显示「（离线队列为空）」，文件损坏时显示服务端 `error`。仓库服务自身不启用离线队列（见第 5 节），这里只是本机队列文件的只读视图；
 - 右栏：
   - 资产详情：oid / size / version，配方或元数据 JSON；只读动作「日志」「与上一版对比」「校验」「下载内容」；
   - **预览区**（详情里元数据下方，选中资产时自动加载，切换资产即释放旧的 `Blob` URL）：
@@ -461,6 +469,9 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 - 协调服务不可达时，写操作与单条查询（`GET /api/locks/<asset>`、`GET /api/reviews/<id>`）返回 502 `coord_error`。
   仓库服务是多用户共享进程，**不启用离线队列**（`Repo(..., offline=False)`）：写操作不会写入服务器上的队列文件；
   离线排队是 CLI / 库层（`Repo(coord=...)` 默认启用）的能力，见 `platform.md` 第 6.4 节。
+- 离线队列视图（`GET /api/queue`）与协调服务是否可达无关：只读仓库所在机器上的 `.zcwt/coord-queue.json`（`source: local`），
+  展示本机 CLI 写入的待重放 / 失败条目；文件损坏时 200 + `error`。网页面板只读展示，不提供重放 / 清空按钮
+  （重放要按各条目的 `actor` 身份访问协调服务，在仓库所在机器上执行 `zcwt coord flush` / `zcwt coord queue clear`）。
 
 ## 6. 限制
 
@@ -479,6 +490,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   演示内核可解析的配方的 SVG 示意图（按 IR 参数直接绘制的示意图，不是真实的 B-rep 渲染；只认单草图 + 拉伸 / 旋转的两节点配方，以及两段拉伸 + `bool.union` 叠放 / `bool.cut` 通孔的布尔组合；不支持圆角、倒角、抽壳、阵列、三个以上输入的布尔、`bool.intersect`、多草图等）；
   其他三维模型（`feature.revolve` 非整周 / 非 Z 轴、`sweep` / `loft`、其他多特征配方等）、Office 文档、数据集表格没有内嵌预览；文本预览仍会整份读取并校验快照（`read_prefix` 校验整份）。
 - 内联返回的 SVG 带 `Content-Security-Policy: sandbox; default-src 'none'`，直接打开时脚本与外部资源被禁止；网页里用 `<img>` 加载，不执行其中脚本。
+- `/api/queue` 是只读视图：不提供网页 / API 的入队、重放或清空；重放与清空仍只在仓库所在机器上用 CLI 完成，且队列文件按仓库路径共享，不区分本机用户。
 
 ## 7. 测试与演示
 
@@ -488,9 +500,10 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   校验（内容篡改、内核与驱动失败）、内容下载（多块往返、HEAD、损坏、清单缺失）、
   预览（`_sniff_mime` 魔数识别与误判（含 `%PDF-`）、`/content?inline=1` 的 MIME / `inline` 处置 / CSP / 非媒体仍附件 / `inline=0`、`/preview` 文本全文与按字节截断 / 替换字符 / `max` 越界 / 大文本默认 64 KiB / `rev` 与缺失资产、
   `preview` 模式 `text / image / audio / video / pdf / none`、PDF 按魔数兜底与类型优先、长方体、旋转体（球 / 圆环 / 圆管）与多特征配方（阶梯轴 / 阶梯块 / 带孔平板）提交与预览、配方 `size`、清单缺失 404 与块篡改 500、`Allow` 与 `HEAD` 与鉴权）、
-  锁与审阅（本地、协调服务、不可达降级、写操作 502）、共享令牌与写令牌鉴权、每用户登录（`/api/auth`、`/api/me`、绑定操作者、
+  锁与审阅（本地、协调服务、不可达降级、写操作 502）、离线队列只读视图（空队列、待重放条目与摘要、flush 业务拒绝后的失败条目与 `last_error`、损坏文件 200 + `error`）、共享令牌与写令牌鉴权、每用户登录（`/api/auth`、`/api/me`、绑定操作者、
   `actor_mismatch`、RBAC 越权、提交作者、审阅人、与共享令牌并存、热重载、自动启用 / 显式路径 / 启动失败）、
   方法约束（405 + `Allow`）、写接口（加锁 / 解锁 / 单条查询、RBAC、审阅流程、提交内容 / 配方、合并各策略与冲突、操作者头、上传上限）、空仓库、CLI `serve`（含 `--users`）。
 - `tests/test_replay.py`：圆柱、长方体（`sketch.rectangle` + `feature.extrude`，`box_ir`）与旋转体（`sphere_ir` / `torus_ir` / `tube_ir`：球、圆环、圆管、内缘贴轴的圆柱、轴左侧镜像）的重放、参数 `@name` 解析、缺省 `angle` / `axis` 与相交 / 跨轴 / 非 360° / 非 Z 轴 / 非法 `center` 报错；布尔多特征（`shaft_ir` / `stepped_box_ir` / `plate_ir`：阶梯轴、阶梯块、带孔平板、圆柱打孔得到圆管）的体积 / 表面积 / 包围盒与解析公式一致、参数化，以及盲孔 / 孔太大 / 混合类型 / 输入数量不对 / 草图输入 / `bool.intersect` 等报错。
 - `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口（含资产列表搜索与分页 `?q=…&limit=2&offset=0`、PNG 图片与 PDF 的 `/preview` 与 `/content?inline=1` 内联 MIME、长方体、旋转体（球 / 圆环 / 圆管）与多特征配方（阶梯轴 / 阶梯块 / 带孔平板）的 `/preview`、文本预览与截断）与写接口
-  （`/api/me` 各角色、共享只读令牌不能写、个人令牌加锁、冒充他人 403、viewer 越权 403、提交内容 / 配方、发起审阅 → 自批被拒 → 评论 → 批准、三路合并、解锁）并打印结果。
+  （`/api/me` 各角色、共享只读令牌不能写、个人令牌加锁、冒充他人 403、viewer 越权 403、提交内容 / 配方、发起审阅 → 自批被拒 → 评论 → 批准、三路合并、解锁）并打印结果，
+  最后向本机队列写入两条待重放条目并读 `/api/queue` 展示离线队列视图。

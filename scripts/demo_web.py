@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""仓库服务演示：读（JSON API、单页网页、日志 / diff / 校验 / 下载 / 预览、锁与审阅）与
+"""仓库服务演示：读（JSON API、单页网页、日志 / diff / 校验 / 下载 / 预览、锁、审阅与离线队列视图）与
 写（每用户登录令牌绑定操作者、RBAC、加锁 / 解锁、提交内容与配方、发起审阅、评论、结论、合并）。"""
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from zcwt.core.coord import OfflineQueue  # noqa: E402
 from zcwt.core.repo import Repo  # noqa: E402
 from zcwt.core.users import UserStore  # noqa: E402
 from zcwt.core.web import RepoWebServer  # noqa: E402
@@ -330,6 +331,15 @@ def main() -> None:
             print("锁：", [(item["asset"], item["owner"], item["reason"]) for item in locks["locks"]])
             status, reviews = _get(server.url + "/api/reviews", token=READ_TOKEN)
             print("审阅：", [(item["id"], item["asset"], item["status"], item["decided_by"]) for item in reviews["reviews"]])
+
+            # 离线队列只读视图：模拟本机 CLI 在协调服务不可达时入队的两条写操作
+            local = OfflineQueue(repo.root / ".zcwt" / "coord-queue.json")
+            local.enqueue("lock.acquire", "alice", {"asset": "paper-001", "reason": "离线加锁"})
+            local.enqueue("review.open", "bob", {"asset": "paper-001", "from": "HEAD~1", "to": "HEAD", "title": "离线审阅"})
+            status, queue = _get(server.url + "/api/queue", token=READ_TOKEN)
+            print(f"离线队列：HTTP {status}  待重放 {queue['pending']}  失败 {queue['failed']}  "
+                  f"{[(item['id'], item['action'], item['summary']) for item in queue['entries']]}")
+            print(f"  （{queue['path']}；重放在仓库所在机器上执行 zcwt coord flush）")
         finally:
             server.stop()
         print("演示完成。")
