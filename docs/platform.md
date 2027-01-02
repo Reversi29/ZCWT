@@ -237,7 +237,10 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=alice ZCWT_CAS_TOKEN=<alice �
     （效果未生效、只是服务端会拒绝的条目照常重放并标 `failed`，跳过只针对「已生效」）；
   - 协调服务仍不可达，或鉴权失败（401）、服务端 / 协议错误 → **停止**，该条与其余保持 `pending`，修好后可再 `flush`。
 - `FlushResult` 字段：`items`（每条 `FlushItem` 的 `outcome` 为 `ok` / `skipped` / `failed` / `pending`）、`ok`、`skipped`、
-  `failed`、`pending`、`stopped`、`reason`；CLI 输出「重放结果：成功 N（已生效跳过 M），失败 …，仍待处理 …」。
+  `failed`、`pending`、`stopped`、`reason`、`deferred`（M8.15：限定范围时未处理、仍保持 `pending` 的条数）；CLI 输出「重放结果：成功 N（已生效跳过 M），失败 …，仍待处理 …」。
+- 限定范围重放（M8.15）：`OfflineQueue.flush(remote, actor=..., allowed=...)` 只处理 `entry.actor == actor`、动作在 `allowed` 白名单里的 `pending` 条目，
+  其余保持 `pending` 并计入 `deferred`（`dry_run` 同样按范围列出将重放的条目）；不传时行为不变（全部重放）。
+  仓库服务的 `POST /api/queue/flush`（见 `web.md` 第 2.4、5 节）用它实现网页端「重放我的条目」：只重放当前操作者自己的、按 `members.json` 有权限的条目。
 - `Repo(coord=...)` 默认启用离线队列（`offline=True`）；仓库服务等共享进程传 `offline=False`，离线时写操作直接 502，
   不写入服务器上的队列文件。
 - 已知限制：`review open` 入队后拿不到服务端分配的审阅 id，所以 `review comment / decide` 只能引用**已经存在**的审阅

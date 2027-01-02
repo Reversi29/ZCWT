@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
 """仓库服务测试：JSON API（读 + 写）、单页网页、内容流式下载与校验、预览（内联 MIME / 文本 / PDF / 模型）、
-锁 / 审阅（本地与协调服务、不可达降级）、离线队列只读视图、token 与写令牌鉴权、每用户登录（令牌绑定操作者）、
+锁 / 审阅（本地与协调服务、不可达降级）、离线队列只读视图与网页端重放、token 与写令牌鉴权、每用户登录（令牌绑定操作者）、
 RBAC、方法约束、空仓库与 CLI serve。"""
 
 import hashlib
@@ -139,8 +139,10 @@ def test_page_served(web):
     assert headers["X-Content-Type-Options"] == "nosniff"
     html = body.decode("utf-8")
     assert "ZCWT 仓库" in html and "/api/assets" in html and "/api/locks" in html and "/api/reviews" in html
-    # 离线队列只读面板
+    # 离线队列面板：只读视图 + 重放我的条目（试运行 / 重放）
     assert "/api/queue" in html and 'id="queue"' in html and "loadQueue" in html and "zcwt coord flush" in html
+    assert "/api/queue/flush" in html and "flushQueue" in html and "renderFlushResult" in html
+    assert 'id="queue-out"' in html and "重放我的条目" in html and "试运行" in html
     assert "set-write-token" in html and "X-ZCWT-Actor" in html
     # 每用户登录界面与接口
     assert "login-token" in html and "/api/auth" in html and "/api/me" in html and "logout-btn" in html
@@ -164,7 +166,7 @@ def test_page_served(web):
 
 
 def test_unknown_paths(web):
-    for path in ("/nope", "/api/nope", "/api/assets/cyl-001/bogus", "/api/assets/cyl-001/log/extra"):
+    for path in ("/nope", "/api/nope", "/api/assets/cyl-001/bogus", "/api/assets/cyl-001/log/extra", "/api/queue/nope"):
         status, err, _ = _call(web, path)
         assert status == 404, path
         assert err["error"] == "not_found"
@@ -174,7 +176,7 @@ def test_repo_info(web, repo):
     status, info, headers = _call(web, "/api/repo")
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert info["service"] == "zcwt-web" and info["version"] == "0.6"
+    assert info["service"] == "zcwt-web" and info["version"] == "0.7"
     assert info["repo"] == "repo"
     assert info["head"] == repo.head()
     assert info["branch"] == repo.branch()
@@ -611,6 +613,102 @@ def test_queue_view(web, repo, workdir):
     assert "离线队列文件无法读取" in data["error"]
 
 
+def test_queue_flush_via_web(workdir, repo):
+    """网页端重放离线队列（M8.15）：只重放当前操作者自己的、有权限的 pending 条目；幂等可重复。"""
+    _write_members(repo)  # alice owner / bob maintainer / carol contributor / dave viewer
+    coord = CasHttpServer(workdir / "flush-coord", port=0).start()
+    server = None
+    try:
+        path = repo.root / ".zcwt" / "coord-queue.json"
+        queue = OfflineQueue(path)
+        queue.enqueue("lock.acquire", "alice", {"asset": "paper-001", "reason": "离线加锁"})  # q-0001
+        queue.enqueue("lock.acquire", "bob", {"asset": "cyl-001"})  # q-0002
+        # carol 是 contributor，没有 review.decide 权限（正常情况下入不了队，这里直接写队列模拟角色变更）
+        queue.enqueue("review.decide", "carol", {"review_id": "r-0001", "verdict": "approved", "note": ""})  # q-0003
+        alice = {"X-ZCWT-Actor": "alice"}
+        bob = {"X-ZCWT-Actor": "bob"}
+
+        server = RepoWebServer(repo.root, port=0, coord=coord.url, actor="alice").start()
+
+        # 试运行：只列出 alice 将重放的条目，不改动队列
+        status, data, _ = _send_json(server, "POST", "/api/queue/flush", {"dry_run": True}, headers=alice)
+        assert status == 200 and data["dry_run"] is True and data["ok"] == 0 and data["items"][0]["outcome"] == "pending"
+        assert [item["id"] for item in data["items"]] == ["q-0001"]
+        assert (data["pending"], data["deferred"], data["stopped"]) == (3, 2, False)
+        assert [entry.id for entry in queue.pending()] == ["q-0001", "q-0002", "q-0003"]
+
+        # 以 alice 重放：q-0001 成功；bob 的条目（他人的）与 carol 的条目（无 review.decide 权限）保留
+        status, data, _ = _send_json(server, "POST", "/api/queue/flush", {}, headers=alice)
+        assert status == 200
+        assert (data["actor"], data["dry_run"], data["ok"], data["skipped"], data["failed"]) == ("alice", False, 1, 0, 0)
+        assert (data["pending"], data["deferred"], data["stopped"], data["reason"]) == (2, 2, False, "")
+        assert data["items"] == [
+            {
+                "id": "q-0001",
+                "action": "lock.acquire",
+                "actor": "alice",
+                "target": "paper-001",
+                "summary": "paper-001（离线加锁）",
+                "outcome": "ok",
+                "detail": "锁 paper-001 持有人 alice",
+            }
+        ]
+        assert [entry.id for entry in queue.pending()] == ["q-0002", "q-0003"]
+        assert CoordRemote(coord.url).get_lock("paper-001").owner == "alice"
+
+        # 以 bob 重放：q-0002 成功；carol 的条目仍保留（bob 不能替 carol 重放）
+        status, data, _ = _send_json(server, "POST", "/api/queue/flush", {}, headers=bob)
+        assert status == 200 and (data["ok"], data["pending"], data["deferred"]) == (1, 1, 1)
+        assert [entry.id for entry in queue.pending()] == ["q-0003"]
+        assert CoordRemote(coord.url).get_lock("cyl-001").owner == "bob"
+
+        # 以 carol 重放：没有 review.decide 权限，条目不动（全部 deferred）
+        status, data, _ = _send_json(server, "POST", "/api/queue/flush", {}, headers={"X-ZCWT-Actor": "carol"})
+        assert status == 200 and (data["ok"], data["pending"], data["deferred"]) == (0, 1, 1) and data["items"] == []
+
+        # dry_run 类型不对 → 400
+        status, err, _ = _send_json(server, "POST", "/api/queue/flush", {"dry_run": "yes"}, headers=alice)
+        assert status == 400 and err["error"] == "invalid_request"
+
+        # 协调服务不可达：队列不变，200 + stopped + reason（不是把条目判为失败）
+        coord.stop()
+        queue.enqueue("lock.acquire", "alice", {"asset": "data-001"})  # q-0004
+        status, data, _ = _send_json(server, "POST", "/api/queue/flush", {}, headers=alice)
+        assert status == 200 and data["stopped"] is True and data["ok"] == 0 and data["failed"] == 0
+        assert "无法连接协调服务" in data["reason"]
+        assert [item["id"] for item in data["items"]] == ["q-0004"] and data["items"][0]["outcome"] == "pending"
+        assert [entry.id for entry in queue.pending()] == ["q-0003", "q-0004"]
+    finally:
+        if server is not None:
+            server.stop()
+        coord.stop()
+
+
+def test_queue_flush_errors_without_coord_or_write_token(web, repo):
+    # 未配置协调服务：无法重放 → 400
+    status, err, _ = _send_json(web, "POST", "/api/queue/flush", {})
+    assert status == 400 and err["error"] == "invalid_request" and "未配置协调服务" in err["message"]
+
+    # 只读令牌不能重放（写操作 401 write_unauthorized）
+    srv = RepoWebServer(repo.root, port=0, token="read", write_token="write").start()
+    try:
+        status, err, _ = _send_json(srv, "POST", "/api/queue/flush", {}, headers={"Authorization": "Bearer read"})
+        assert status == 401 and err["error"] == "write_unauthorized"
+    finally:
+        srv.stop()
+
+    # 队列文件损坏 → 500 queue_error
+    coord = CasHttpServer(repo.root.parent / "broken-queue-coord", port=0).start()
+    srv = RepoWebServer(repo.root, port=0, coord=coord.url).start()
+    try:
+        (repo.root / ".zcwt" / "coord-queue.json").write_text("{broken", encoding="utf-8")
+        status, err, _ = _send_json(srv, "POST", "/api/queue/flush", {})
+        assert status == 500 and err["error"] == "queue_error" and "离线队列文件无法读取" in err["message"]
+    finally:
+        srv.stop()
+        coord.stop()
+
+
 # ---- token 鉴权与只读约束 ----
 
 
@@ -648,6 +746,8 @@ def test_token_auth(repo):
         ):
             status, _, _ = _raw(srv, "GET", path)
             assert status == 401, path
+        status, _, _ = _raw(srv, "POST", "/api/queue/flush", headers={"Authorization": "Bearer wrong"})
+        assert status == 401
     finally:
         srv.stop()
 
@@ -668,6 +768,8 @@ def test_token_auth(repo):
         ("POST", "/api/locks/cyl-001", "GET, HEAD, PUT, DELETE"),
         ("DELETE", "/api/reviews", "GET, HEAD, POST"),
         ("POST", "/api/queue", "GET, HEAD"),
+        ("GET", "/api/queue/flush", "POST"),
+        ("DELETE", "/api/queue/flush", "POST"),
         ("PUT", "/api/reviews/r-0001", "GET, HEAD"),
         ("GET", "/api/reviews/r-0001/comments", "POST"),
         ("GET", "/api/reviews/r-0001/decisions", "POST"),

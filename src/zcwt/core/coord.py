@@ -571,6 +571,7 @@ class FlushResult:
     stopped: bool = False  # 中途停止（协调服务不可达 / 鉴权或服务端错误），其余保持 pending
     reason: str = ""
     dry_run: bool = False
+    deferred: int = 0  # 限定重放范围（actor / allowed）时未处理、仍保持 pending 的条数（他人的条目或无权限的条目）
 
 
 def _offline_message(entry: QueueEntry, deduped: bool = False) -> str:
@@ -764,7 +765,14 @@ class OfflineQueue:
                 self._save(data)
             return removed
 
-    def flush(self, remote: CoordRemote, *, dry_run: bool = False) -> FlushResult:
+    def flush(
+        self,
+        remote: CoordRemote,
+        *,
+        dry_run: bool = False,
+        actor: str | None = None,
+        allowed: frozenset[str] | set[str] | None = None,
+    ) -> FlushResult:
         """按入队顺序重放 pending 条目（幂等：可安全地重复 flush）。
 
         - 成功：移除条目；
@@ -774,27 +782,39 @@ class OfflineQueue:
         - 协调服务不可达或鉴权 / 服务端 / 协议错误（CoordUnreachable / CoordError）：停止，
           该条与其余 pending 保持原样，修好后可再次 flush；
         - dry_run：只列出将重放的条目，不改动队列。
+        - 限定范围（M8.15，网页端按操作者重放用）：actor 非空时只处理该操作者的 pending 条目；
+          allowed 非空时只处理 action 在白名单里的 pending 条目；不在范围内的 pending 条目原样保留，
+          计入 deferred（dry_run 同样按范围列出将重放的条目）。
         """
         with self._mutex:
             data = self._load()
             raw_entries = [raw for raw in data["entries"] if isinstance(raw, dict)]
             entries = [QueueEntry.from_dict(raw) for raw in raw_entries]
+
+            def _in_scope(entry: QueueEntry) -> bool:
+                if actor is not None and entry.actor != actor:
+                    return False
+                if allowed is not None and entry.action not in allowed:
+                    return False
+                return True
+
             if dry_run:
-                items = [
-                    FlushItem(entry, "pending", "（dry-run，未执行）")
-                    for entry in entries
-                    if entry.status == "pending"
-                ]
+                scoped = [entry for entry in entries if entry.status == "pending" and _in_scope(entry)]
+                items = [FlushItem(entry, "pending", "（dry-run，未执行）") for entry in scoped]
                 pending = sum(1 for entry in entries if entry.status == "pending")
-                return FlushResult(items=items, pending=pending, dry_run=True)
+                return FlushResult(items=items, pending=pending, dry_run=True, deferred=pending - len(scoped))
             items: list[FlushItem] = []
             remaining: list[dict[str, Any]] = []
-            ok = skipped = failed = 0
+            ok = skipped = failed = deferred = 0
             stopped = False
             reason = ""
             changed = False
             for raw, entry in zip(raw_entries, entries):
                 if entry.status != "pending" or stopped:
+                    remaining.append(raw)
+                    continue
+                if not _in_scope(entry):
+                    deferred += 1
                     remaining.append(raw)
                     continue
                 try:
@@ -839,6 +859,7 @@ class OfflineQueue:
                 pending=pending,
                 stopped=stopped,
                 reason=reason,
+                deferred=deferred,
             )
 
 

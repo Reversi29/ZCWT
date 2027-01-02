@@ -370,6 +370,41 @@ def test_flush_business_rejection_marks_failed_and_continues(server, workdir):
         fresh.stop()
 
 
+def test_flush_scoped_to_actor_and_allowed_actions(server, workdir):
+    """限定范围重放（M8.15）：只重放指定操作者、指定动作的 pending 条目，其余保留并计入 deferred。"""
+    queue = OfflineQueue(workdir / "q.json")
+    queue.enqueue("lock.acquire", "alice", {"asset": "a-1", "reason": "alice 的"})  # q-0001
+    queue.enqueue("lock.acquire", "bob", {"asset": "b-1", "reason": "bob 的"})  # q-0002
+    queue.enqueue("review.open", "alice", {"asset": "a-1", "from": "HEAD~1", "to": "HEAD", "title": "初审"})  # q-0003
+    remote = CoordRemote(server.url)
+
+    # dry-run 也按范围列出：只有 alice 的 pending 条目；不在范围（carol）时为空
+    preview = queue.flush(remote, dry_run=True, actor="alice")
+    assert preview.dry_run and preview.pending == 3 and preview.deferred == 1
+    assert [item.entry.id for item in preview.items] == ["q-0001", "q-0003"]
+    empty = queue.flush(remote, dry_run=True, actor="carol")
+    assert empty.items == [] and empty.pending == 3 and empty.deferred == 3
+    assert len(queue.pending()) == 3
+
+    # 只重放 alice 的 lock.acquire：bob 的条目与 alice 的 review.open（不在 allowed 里）都保留
+    first = queue.flush(remote, actor="alice", allowed={"lock.acquire"})
+    assert (first.ok, first.skipped, first.failed, first.pending, first.deferred, first.stopped) == (1, 0, 0, 2, 2, False)
+    assert [item.entry.id for item in first.items] == ["q-0001"]
+    assert [entry.id for entry in queue.pending()] == ["q-0002", "q-0003"]
+    assert remote.get_lock("a-1").owner == "alice" and remote.get_lock("b-1") is None
+
+    # 只重放 bob：alice 的 review.open 仍不动
+    second = queue.flush(remote, actor="bob", allowed={"lock.acquire", "review.open"})
+    assert (second.ok, second.pending, second.deferred) == (1, 1, 1)
+    assert [entry.id for entry in queue.pending()] == ["q-0003"]
+    assert remote.get_lock("b-1").owner == "bob"
+
+    # 不带范围时行为不变：全部重放
+    third = queue.flush(remote)
+    assert (third.ok, third.pending, third.deferred) == (1, 0, 0)
+    assert queue.entries() == []
+
+
 def test_flush_stops_when_unreachable_and_dry_run(workdir):
     queue = OfflineQueue(workdir / "q.json")
     queue.enqueue("lock.acquire", "alice", {"asset": "doc", "reason": ""})

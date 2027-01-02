@@ -39,6 +39,10 @@
     POST   /api/assets/<id>/content?type=&message=   提交内容：请求体为原始字节，type 必填
     POST   /api/assets/<id>/recipe           提交配方，JSON {"recipe","message"}
     POST   /api/assets/<id>/merge            合并到 HEAD，JSON {"theirs","message","base","review"}
+    POST   /api/queue/flush                  重放离线队列里当前操作者自己的待重放条目，JSON {"dry_run": false}（可空）；
+                                             只处理 entry.actor == 当前操作者且按 members.json 有对应权限的条目，
+                                             其余 pending 条目保持原样（计入 deferred）；幂等，可重复调用；
+                                             协调服务不可达时队列不变，响应 stopped=true + reason
 
 鉴权（Bearer token，Authorization: Bearer <令牌>）有三种模式：
 - 每用户登录：用户令牌文件（--users / ZCWT_WEB_USERS，缺省 <repo>/.zcwt/users.json 存在时自动启用）。
@@ -55,7 +59,7 @@
 400（参数或版本不合法）、401（token）、403（权限不足 / 令牌与操作者不符）、404（资产 / 锁 / 审阅 / 路径不存在）、
 405（方法不支持）、409（锁被占、审阅冲突、合并冲突 / 失败、没有变更可提交）、
 411（缺少 Content-Length）、413（请求体过大）、422（校验 / 类型 / 内核 / 重放失败）、
-500（仓库或 CAS 读写失败）、502（协调服务不可达）。
+500（仓库或 CAS 读写失败；离线队列文件损坏为 queue_error）、502（协调服务不可达）。
 """
 
 from __future__ import annotations
@@ -86,7 +90,7 @@ from zcwt.core.users import USERS_FILE, USERS_ENV, UserStore, UserStoreError, lo
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
-API_VERSION = "0.6"
+API_VERSION = "0.7"
 DEFAULT_PORT = 8788
 WRITE_TOKEN_ENV = "ZCWT_WEB_WRITE_TOKEN"
 MAX_UPLOAD_BYTES = 64 << 20  # 内容上传请求体默认上限（64 MiB）
@@ -116,6 +120,14 @@ _INLINE_MIMES = frozenset(
 )
 _SVG_HEAD_RE = re.compile(rb"^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*<svg[\s>]", re.DOTALL)
 _WRITE_ACTIONS = ("commit", "lock", "unlock.any", "review.open", "review.comment", "review.decide")
+# 离线队列动作 → members.json 里的权限动作（网页端重放时按当前操作者的权限过滤）
+_QUEUE_ACTION_PERMS = {
+    "lock.acquire": "lock",
+    "lock.release": "lock",
+    "review.open": "review.open",
+    "review.comment": "review.comment",
+    "review.decide": "review.decide",
+}
 _REVIEW_STATUSES = ("open", "approved", "rejected")
 _REVIEW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MAX_LOG_LIMIT = 200
@@ -273,7 +285,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
     </section>
     <section class="panel"><h2>锁</h2><div id="locks" class="muted">加载中…</div></section>
     <section class="panel"><h2>审阅</h2><div id="reviews" class="muted">加载中…</div></section>
-    <section class="panel"><h2>离线队列</h2><div id="queue" class="muted">加载中…</div></section>
+    <section class="panel"><h2>离线队列</h2><div id="queue" class="muted">加载中…</div><div id="queue-out"></div></section>
   </div>
   <div>
     <section class="panel" id="detail"><p class="muted">从左侧选择一个资产。</p></section>
@@ -550,9 +562,14 @@ async function loadQueue() {
       if (!data.error) box.append(el("p", { class: "muted" }, "（离线队列为空）"));
       return;
     }
-    // 队列只读展示：仓库服务不启用离线队列，条目由本机 CLI 写入，重放 / 清空也在本机执行
+    // 条目由本机 CLI 写入；网页只能重放「自己的」待重放条目，清空仍需在本机执行 CLI
     box.append(el("p", { class: "muted" }, "待重放 " + data.pending + " 条 · 失败 " + data.failed +
-      " 条 · 本机执行 zcwt coord flush 重放，zcwt coord queue clear --failed 清除失败条目"));
+      " 条 · 重放只处理当前操作者自己的条目（幂等，可重复执行）；也可在本机执行 zcwt coord flush，zcwt coord queue clear --failed 清除失败条目"));
+    if (data.pending) {
+      box.append(el("div", { class: "actions" },
+        el("button", { onclick: () => flushQueue(true) }, "试运行"),
+        el("button", { onclick: () => flushQueue(false) }, "重放我的条目")));
+    }
     for (const e of entries) {
       const status = e.status === "pending" ? "待重放" : (e.status === "failed" ? "失败" : e.status);
       box.append(el("div", { class: "row" },
@@ -563,6 +580,41 @@ async function loadQueue() {
     }
   } catch (err) {
     box.append(el("p", { class: "err" }, err.message));
+  }
+}
+
+const FLUSH_LABELS = { ok: "成功", skipped: "已生效", failed: "失败", pending: "未处理" };
+
+function renderFlushResult(out, data) {
+  out.replaceChildren();
+  const parts = [
+    "成功 " + data.ok + "（已生效跳过 " + data.skipped + "）",
+    "失败 " + data.failed,
+    "仍待处理 " + data.pending,
+  ];
+  if (data.deferred) parts.push("未重放（他人的条目或无权限）" + data.deferred);
+  const head = (data.dry_run ? "试运行（未执行）：将重放 " + data.items.length + " 条 · " : "") + parts.join("，");
+  out.append(el("p", { class: (data.failed || data.stopped) ? "err" : "ok" }, head));
+  if (data.stopped) out.append(el("p", { class: "err" }, "已停止：" + data.reason));
+  for (const item of data.items) {
+    out.append(el("div", { class: "row" },
+      el("span", { class: "name" }, item.id + " · " + item.action),
+      el("span", { class: "meta" }, (FLUSH_LABELS[item.outcome] || item.outcome) + " · " + item.actor +
+        " · " + item.summary + (item.detail ? " · " + item.detail : ""))));
+  }
+}
+
+async function flushQueue(dryRun) {
+  const out = $("queue-out");
+  out.replaceChildren(el("p", { class: "muted" }, dryRun ? "试运行中…" : "重放中…"));
+  try {
+    const data = await api("/api/queue/flush", { method: "POST", json: { dry_run: !!dryRun } });
+    renderFlushResult(out, data);
+    loadQueue();
+    loadLocks();
+    loadReviews();
+  } catch (err) {
+    showError(out, err);
   }
 }
 
@@ -2091,11 +2143,8 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._locks(method, path, head_only)
         elif path == "/api/reviews" or path.startswith("/api/reviews/"):
             self._reviews(method, path, head_only)
-        elif path == "/api/queue":
-            if method not in ("GET", "HEAD"):
-                self._method_not_allowed("GET, HEAD", head_only=head_only)
-                return
-            self._queue(head_only)
+        elif path == "/api/queue" or path.startswith("/api/queue/"):
+            self._queue(method, path, head_only)
         else:
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
 
@@ -2698,7 +2747,23 @@ class _WebHandler(BaseHTTPRequestHandler):
             return
         self._json(200, {"source": source, "review": review.to_dict()}, head_only=head_only)
 
-    def _queue(self, head_only: bool) -> None:
+    def _queue(self, method: str, path: str, head_only: bool) -> None:
+        rest = path[len("/api/queue") :]
+        if rest in ("", "/"):
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            self._queue_view(head_only)
+            return
+        if rest == "/flush":
+            if method != "POST":
+                self._method_not_allowed("POST", head_only=head_only)
+                return
+            self._queue_flush(head_only)
+            return
+        self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
+
+    def _queue_view(self, head_only: bool) -> None:
         """离线队列（只读）：读仓库所在机器上的 .zcwt/coord-queue.json。
 
         仓库服务是多用户共享进程，不启用离线队列（协调服务不可达时写操作直接 502），
@@ -2728,6 +2793,69 @@ class _WebHandler(BaseHTTPRequestHandler):
                 "pending": sum(1 for entry in entries if entry.status == "pending"),
                 "failed": sum(1 for entry in entries if entry.status == "failed"),
                 "entries": items,
+            },
+            head_only=head_only,
+        )
+
+    def _queue_flush(self, head_only: bool) -> None:
+        """重放离线队列里当前操作者自己的待重放条目（幂等，可重复调用）。
+
+        只处理 entry.actor == 当前操作者、且操作者按 members.json 有对应权限的条目
+        （协调服务按令牌绑定操作者，网页不能替别人重放）；其余 pending 条目保持原样，计入 deferred。
+        协调服务不可达时队列不变（stopped=True + reason）；队列文件损坏为 500 queue_error。
+        """
+        actor = self._actor(head_only)
+        if actor is None:
+            return
+        body = self._json_body(head_only)
+        if body is None:
+            return
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            self._error(400, "invalid_request", "dry_run 必须是布尔值", head_only=head_only)
+            return
+        repo = self._repo_for(actor, self._cred)
+        remote = repo.coord_remote
+        if remote is None:
+            self._error(400, "invalid_request", "未配置协调服务，离线队列无法重放", head_only=head_only)
+            return
+        policy = self.state.repo.policy
+        allowed = frozenset(
+            action for action, perm in _QUEUE_ACTION_PERMS.items() if policy.allowed(actor, perm)
+        )
+        queue = OfflineQueue(self.state.root / ".zcwt" / "coord-queue.json")
+        try:
+            result = queue.flush(remote, dry_run=dry_run, actor=actor, allowed=allowed)
+        except CoordError as exc:
+            self._error(500, "queue_error", str(exc), head_only=head_only)
+            return
+        items = []
+        for item in result.items:
+            entry = item.entry
+            items.append(
+                {
+                    "id": entry.id,
+                    "action": entry.action,
+                    "actor": entry.actor,
+                    "target": entry.target(),
+                    "summary": entry.summary(),
+                    "outcome": item.outcome,
+                    "detail": item.detail,
+                }
+            )
+        self._json(
+            200,
+            {
+                "actor": actor,
+                "dry_run": result.dry_run,
+                "ok": result.ok,
+                "skipped": result.skipped,
+                "failed": result.failed,
+                "pending": result.pending,
+                "deferred": result.deferred,
+                "stopped": result.stopped,
+                "reason": result.reason,
+                "items": items,
             },
             head_only=head_only,
         )

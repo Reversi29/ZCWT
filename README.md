@@ -53,6 +53,8 @@ python3 -m zcwt.cli coord clear [--failed]            # 清空队列 / 只清失
 python3 -m zcwt.cli -C <repo> user add alice --role owner          # 生成个人令牌（只显示一次）；另见 user list / rotate / remove
 python3 -m zcwt.cli -C <repo> serve [--port 8788] [--token s3cret] [--write-token w3cret] [--actor alice] [--coord http://127.0.0.1:8787]
 curl -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/me   # 身份 / 角色 / 权限
+curl -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/queue  # 离线队列（本机 .zcwt/coord-queue.json 的待重放 / 失败条目；网页左栏有面板）
+curl -X POST -H "Authorization: Bearer <alice的个人令牌>" -d '{"dry_run": true}' http://127.0.0.1:8788/api/queue/flush  # 只重放 alice 自己的、有权限的条目（试运行；去掉 dry_run 即执行）
 curl -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/assets  # 资产列表
 curl -O -J -H "Authorization: Bearer <alice的个人令牌>" http://127.0.0.1:8788/api/assets/<id>/content  # 流式下载快照
 curl -H "Authorization: Bearer <alice的个人令牌>" "http://127.0.0.1:8788/api/assets/paper-001/preview?max=4096"  # 预览：文本前 N 字节；图片 / 音视频 / PDF 返回 preview 提示

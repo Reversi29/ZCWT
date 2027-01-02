@@ -21,6 +21,7 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from zcwt.core.cas_http import CasHttpServer  # noqa: E402
 from zcwt.core.coord import OfflineQueue  # noqa: E402
 from zcwt.core.repo import Repo  # noqa: E402
 from zcwt.core.users import UserStore  # noqa: E402
@@ -340,6 +341,28 @@ def main() -> None:
             print(f"离线队列：HTTP {status}  待重放 {queue['pending']}  失败 {queue['failed']}  "
                   f"{[(item['id'], item['action'], item['summary']) for item in queue['entries']]}")
             print(f"  （{queue['path']}；重放在仓库所在机器上执行 zcwt coord flush）")
+
+            # 网页端重放：另起一个配置了协调服务的仓库服务（同一仓库）；alice 用自己的个人令牌重放自己的条目，
+            # bob 的条目（他人的）保持待重放
+            coord = CasHttpServer(base / "coord", port=0).start()
+            replay = RepoWebServer(
+                repo.root, port=0, coord=coord.url, users=store, token=READ_TOKEN, write_token=WRITE_TOKEN, actor="alice"
+            ).start()
+            try:
+                status, data = _call(replay, "POST", "/api/queue/flush", {"dry_run": True}, token=tokens["alice"])
+                print(f"alice 试运行重放：HTTP {status}  将重放 {[item['id'] for item in data['items']]}  "
+                      f"未重放（他人的条目或无权限）{data['deferred']}")
+                status, data = _call(replay, "POST", "/api/queue/flush", {}, token=tokens["alice"])
+                print(f"alice 重放我的条目：HTTP {status}  成功 {data['ok']}  已生效 {data['skipped']}  失败 {data['failed']}  "
+                      f"仍待处理 {data['pending']}  未重放（他人的条目或无权限）{data['deferred']}")
+                for item in data["items"]:
+                    print(f"  {item['id']} · {item['action']} → {item['outcome']}  {item['detail']}")
+                status, queue = _get(replay.url + "/api/queue", token=READ_TOKEN)
+                print(f"重放后队列：待重放 {queue['pending']}  "
+                      f"{[(item['id'], item['actor'], item['action']) for item in queue['entries']]}")
+            finally:
+                replay.stop()
+                coord.stop()
         finally:
             server.stop()
         print("演示完成。")
