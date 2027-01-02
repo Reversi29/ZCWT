@@ -13,7 +13,7 @@ from typing import Any
 
 from zcwt import __version__
 from zcwt.core.cas_http import CasHttpServer
-from zcwt.core.coord import CoordError
+from zcwt.core.coord import CoordError, OfflineQueue, OfflineQueued
 from zcwt.core.kernels import default_kernels, kernel_for
 from zcwt.core.locks import LockError
 from zcwt.core.merge import MergeConflict, MergeError, merge_asset
@@ -376,14 +376,26 @@ def _cmd_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def _queued_offline(exc: OfflineQueued) -> int:
+    """离线入队的写操作：打印入队信息，按成功返回（操作没有执行，恢复后由 zcwt coord flush 重放）。"""
+    print(str(exc))
+    return 0
+
+
 def _cmd_lock(args: argparse.Namespace) -> int:
     repo = _repo(args)
     if args.lock_command == "acquire":
-        lock = repo.lock_asset(args.asset, args.reason or "")
+        try:
+            lock = repo.lock_asset(args.asset, args.reason or "")
+        except OfflineQueued as exc:
+            return _queued_offline(exc)
         print(f"已锁定 {lock.asset}（{lock.owner}）")
         return 0
     if args.lock_command == "release":
-        lock = repo.unlock_asset(args.asset)
+        try:
+            lock = repo.unlock_asset(args.asset)
+        except OfflineQueued as exc:
+            return _queued_offline(exc)
         print(f"已解锁 {lock.asset}（原持有人 {lock.owner}）")
         return 0
     locks = repo.locks()
@@ -404,15 +416,24 @@ def _cmd_review(args: argparse.Namespace) -> int:
     repo = _repo(args)
     manager = _reviews(repo)
     if args.review_command == "open":
-        review = manager.open(repo.actor, args.asset, args.rev_from, args.rev_to, args.title or "")
+        try:
+            review = manager.open(repo.actor, args.asset, args.rev_from, args.rev_to, args.title or "")
+        except OfflineQueued as exc:
+            return _queued_offline(exc)
         print(f"审阅已发起：{review.id}  {review.asset}  {review.rev_from} → {review.rev_to}")
         return 0
     if args.review_command == "comment":
-        review = manager.comment(repo.actor, args.review_id, args.body)
+        try:
+            review = manager.comment(repo.actor, args.review_id, args.body)
+        except OfflineQueued as exc:
+            return _queued_offline(exc)
         print(f"评论已添加：{review.id}（共 {len(review.comments)} 条）")
         return 0
     if args.review_command == "decide":
-        review = manager.decide(repo.actor, args.review_id, args.verdict, args.note or "")
+        try:
+            review = manager.decide(repo.actor, args.review_id, args.verdict, args.note or "")
+        except OfflineQueued as exc:
+            return _queued_offline(exc)
         print(f"审阅结论：{review.id} → {review.status}（{review.decided_by}）")
         return 0
     if args.review_command == "show":
@@ -425,6 +446,69 @@ def _cmd_review(args: argparse.Namespace) -> int:
     for review in reviews:
         print(f"{review.id}  {review.status:<9} {review.asset}  {review.rev_from}..{review.rev_to}  {review.author}")
     return 0
+
+
+def _queue_of(repo: Repo) -> OfflineQueue:
+    """离线队列：协调模式用 Repo 的队列；本地模式直接读 .zcwt/coord-queue.json（只查看 / 清空）。"""
+    if repo.offline_queue is not None:
+        return repo.offline_queue
+    return OfflineQueue(repo.root / ".zcwt" / "coord-queue.json")
+
+
+def _cmd_coord(args: argparse.Namespace) -> int:
+    repo = _repo(args)
+    queue = _queue_of(repo)
+    command = getattr(args, "coord_command", None) or "queue"
+    if command == "queue":
+        entries = queue.entries()
+        if not entries:
+            print("离线队列为空")
+            return 0
+        for entry in entries:
+            error = f"  {entry.last_error}" if entry.last_error else ""
+            print(
+                f"{entry.id}  {entry.status:<7} {entry.action:<14} {entry.actor:<12} "
+                f"{entry.created}  {entry.summary()}{error}"
+            )
+        return 0
+    if command == "clear":
+        failed_only = bool(getattr(args, "failed", False))
+        removed = queue.clear(failed_only=failed_only)
+        suffix = "（仅失败条目）" if failed_only else ""
+        print(f"已清除 {removed} 条离线队列条目{suffix}")
+        return 0
+    # flush：需要协调服务地址
+    if repo.coord_remote is None:
+        raise CoordError("重放离线队列需要指定协调服务（--coord 或 ZCWT_COORD_REMOTE）")
+    if bool(getattr(args, "dry_run", False)):
+        result = queue.flush(repo.coord_remote, dry_run=True)
+        if not result.items:
+            print("没有待重放的操作")
+            return 0
+        print(f"将重放 {len(result.items)} 条待处理操作（dry-run，未执行）：")
+        for item in result.items:
+            print(f"{item.entry.id}  {item.entry.action:<14} {item.entry.summary()}")
+        return 0
+    result = queue.flush(repo.coord_remote)
+    labels = {"ok": "成功", "failed": "失败", "pending": "未处理"}
+    for item in result.items:
+        entry = item.entry
+        print(
+            f"{entry.id}  {entry.action:<14} {entry.summary()}  → "
+            f"{labels.get(item.outcome, item.outcome)}：{item.detail}"
+        )
+    failed_left = sum(1 for entry in queue.entries() if entry.status == "failed")
+    if not result.items and result.pending == 0:
+        if failed_left:
+            print(f"没有待重放的操作（队列中另有 {failed_left} 条失败条目，可用 zcwt coord clear --failed 清除）")
+        else:
+            print("离线队列为空，没有待重放的操作")
+        return 0
+    tail = f"（{result.reason}）" if result.stopped and result.reason else ""
+    print(f"重放结果：成功 {result.ok}，失败 {result.failed}，仍待处理 {result.pending}{tail}")
+    if failed_left:
+        print(f"失败条目累计 {failed_left} 条（zcwt coord queue 查看，zcwt coord clear --failed 清除）")
+    return 0 if result.failed == 0 and result.pending == 0 else 1
 
 
 def _cmd_import(args: argparse.Namespace) -> int:
@@ -723,6 +807,15 @@ def build_parser() -> argparse.ArgumentParser:
     review_show = review_sub.add_parser("show", help="查看审阅详情")
     review_show.add_argument("review_id")
     review_p.set_defaults(func=_cmd_review)
+
+    coord_p = sub.add_parser("coord", help="协调服务离线队列：查看 / 重放 / 清空")
+    coord_sub = coord_p.add_subparsers(dest="coord_command")
+    coord_sub.add_parser("queue", help="列出离线队列（默认）")
+    coord_flush = coord_sub.add_parser("flush", help="按入队顺序重放待处理操作（需要 --coord）")
+    coord_flush.add_argument("--dry-run", action="store_true", help="只列出将重放的操作，不执行")
+    coord_clear = coord_sub.add_parser("clear", help="清空离线队列")
+    coord_clear.add_argument("--failed", action="store_true", help="只清除失败条目")
+    coord_p.set_defaults(func=_cmd_coord)
 
     import_p = sub.add_parser("import", help="把已有目录 / Git 仓库导入为内容资产")
     import_p.add_argument("source")

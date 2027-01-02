@@ -30,6 +30,15 @@
     403 actor_mismatch（X-ZCWT-Actor 与令牌主人不符） → PermissionDenied
     404 锁 / 审阅不存在                               → LockError / ReviewError
     409 锁被他人持有、审阅已结束                      → LockError / ReviewError
+
+离线队列（M8.10）：
+    CoordRemote 连接失败 / 超时 → CoordUnreachable（CoordError 子类，可重试）；
+    配置了队列的远端管理器（`Repo(coord=...)` 默认启用）把「加锁 / 解锁 / 发起审阅 / 评论 / 结论」
+    写入本地 `<repo>/.zcwt/coord-queue.json`（OfflineQueue），并抛 OfflineQueued 告知调用方
+    「没有执行、已排队」——离线时不会用本地状态假装成功；
+    服务恢复后执行 `zcwt coord flush`（OfflineQueue.flush）按入队顺序重放：成功的移除，
+    业务拒绝（403 / 409 / 400）标记 failed 并继续，仍不可达或鉴权 / 服务端错误则停止并保留其余 pending。
+    读操作（锁列表 / 审阅列表）离线时仍直接失败。
 """
 
 from __future__ import annotations
@@ -41,10 +50,12 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import quote, urlsplit
 
+from zcwt.core.cas import _atomic_write
 from zcwt.core.locks import Lock, LockError, LockManager
 from zcwt.core.permissions import PermissionDenied, Policy
 from zcwt.core.reviews import VERDICTS, Review, ReviewError, ReviewManager
@@ -53,10 +64,28 @@ TOKEN_ENV = "ZCWT_CAS_TOKEN"  # 与 CAS 端点共用同一个 token 环境变量
 ACTOR_HEADER = "X-ZCWT-Actor"
 COORD_ENV = "ZCWT_COORD_REMOTE"
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+QUEUE_ACTIONS = ("lock.acquire", "lock.release", "review.open", "review.comment", "review.decide")
+QUEUE_VERSION = 1
 
 
 class CoordError(RuntimeError):
     """协调服务不可达、返回异常或协议错误。"""
+
+
+class CoordUnreachable(CoordError):
+    """协调服务不可达（连接失败或超时）：可重试，写操作可进入离线队列。"""
+
+
+class OfflineQueued(CoordError):
+    """协调服务不可达：操作没有执行，已加入本地离线队列。"""
+
+    def __init__(self, message: str, entry: "QueueEntry") -> None:
+        super().__init__(message)
+        self.entry = entry
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def is_coord_url(value: str) -> bool:
@@ -126,9 +155,9 @@ class CoordRemote:
                 data = b""
             return _Resp(status=int(exc.code), body=data)
         except urllib.error.URLError as exc:
-            raise CoordError(f"无法连接协调服务 {self.url}：{exc.reason}") from exc
+            raise CoordUnreachable(f"无法连接协调服务 {self.url}：{exc.reason}") from exc
         except (OSError, ValueError) as exc:  # 超时、连接被重置等
-            raise CoordError(f"无法连接协调服务 {self.url}：{exc}") from exc
+            raise CoordUnreachable(f"无法连接协调服务 {self.url}：{exc}") from exc
 
     def _fail(self, resp: _Resp, what: str) -> NoReturn:
         code, message = _error_info(resp)
@@ -274,11 +303,16 @@ class CoordRemote:
 
 
 class RemoteLockManager:
-    """与 LockManager 同接口的远端锁表（读写协调服务）。"""
+    """与 LockManager 同接口的远端锁表（读写协调服务）。
 
-    def __init__(self, remote: CoordRemote, actor: str) -> None:
+    配置 queue（离线队列）时，协调服务不可达的加锁 / 解锁会入队并抛 OfflineQueued；
+    未配置 queue 时原样抛 CoordUnreachable。读操作始终直连，离线时不入队。
+    """
+
+    def __init__(self, remote: CoordRemote, actor: str, queue: "OfflineQueue | None" = None) -> None:
         self.remote = remote
         self.actor = actor
+        self.queue = queue
 
     def get(self, asset: str) -> Lock | None:
         return self.remote.get_lock(asset)
@@ -286,19 +320,47 @@ class RemoteLockManager:
     def all(self) -> list[Lock]:
         return self.remote.locks()
 
+    def _queued(self, action: str, actor: str, params: dict[str, Any]) -> OfflineQueued | None:
+        if self.queue is None:
+            return None
+        entry = self.queue.enqueue(action, actor, params)
+        return OfflineQueued(_offline_message(entry), entry)
+
     def acquire(self, asset: str, owner: str, reason: str = "") -> Lock:
-        return self.remote.acquire(asset, owner, reason)
+        try:
+            return self.remote.acquire(asset, owner, reason)
+        except CoordUnreachable as exc:
+            queued = self._queued("lock.acquire", owner, {"asset": asset, "reason": reason})
+            if queued is None:
+                raise
+            raise queued from exc
 
     def release(self, asset: str) -> Lock:
-        return self.remote.release(asset, self.actor)
+        try:
+            return self.remote.release(asset, self.actor)
+        except CoordUnreachable as exc:
+            queued = self._queued("lock.release", self.actor, {"asset": asset})
+            if queued is None:
+                raise
+            raise queued from exc
 
 
 class RemoteReviewManager:
-    """与 ReviewManager 同接口的远端审阅表（权限仍先在本地按 repo.policy 判定）。"""
+    """与 ReviewManager 同接口的远端审阅表（权限仍先在本地按 repo.policy 判定）。
 
-    def __init__(self, remote: CoordRemote, policy: Policy | None = None) -> None:
+    配置 queue（离线队列）时，协调服务不可达的发起 / 评论 / 结论会入队并抛 OfflineQueued；
+    未配置 queue 时原样抛 CoordUnreachable。读操作始终直连，离线时不入队。
+    """
+
+    def __init__(
+        self,
+        remote: CoordRemote,
+        policy: Policy | None = None,
+        queue: "OfflineQueue | None" = None,
+    ) -> None:
         self.remote = remote
         self.policy = policy
+        self.queue = queue
 
     def _require(self, actor: str, action: str) -> None:
         if self.policy is not None:
@@ -306,6 +368,12 @@ class RemoteReviewManager:
 
     def _single_user(self) -> bool:
         return self.policy is None or not self.policy.exists()
+
+    def _queued(self, action: str, actor: str, params: dict[str, Any]) -> OfflineQueued | None:
+        if self.queue is None:
+            return None
+        entry = self.queue.enqueue(action, actor, params)
+        return OfflineQueued(_offline_message(entry), entry)
 
     def open(
         self,
@@ -318,30 +386,330 @@ class RemoteReviewManager:
         self._require(actor, "review.open")
         if not asset or not rev_from or not rev_to:
             raise ReviewError("发起审阅需要 asset、from、to")
-        return self.remote.open_review(actor, asset, rev_from, rev_to, title)
+        try:
+            return self.remote.open_review(actor, asset, rev_from, rev_to, title)
+        except CoordUnreachable as exc:
+            queued = self._queued(
+                "review.open",
+                actor,
+                {"asset": asset, "from": rev_from, "to": rev_to, "title": title},
+            )
+            if queued is None:
+                raise
+            raise queued from exc
 
     def comment(self, actor: str, review_id: str, body: str) -> Review:
         self._require(actor, "review.comment")
         if not body.strip():
             raise ReviewError("评论内容不能为空")
-        return self.remote.comment_review(actor, review_id, body)
+        try:
+            return self.remote.comment_review(actor, review_id, body)
+        except CoordUnreachable as exc:
+            queued = self._queued("review.comment", actor, {"review_id": review_id, "body": body})
+            if queued is None:
+                raise
+            raise queued from exc
 
     def decide(self, actor: str, review_id: str, verdict: str, note: str = "") -> Review:
         if verdict not in VERDICTS:
             raise ReviewError(f"未知结论：{verdict!r}（应为 approved 或 rejected）")
         self._require(actor, "review.decide")
-        # 本地有成员策略时与本地模式一样先校验「审阅人不得是发起人」，再交给服务端
+        # 本地有成员策略时与本地模式一样先校验「审阅人不得是发起人」，再交给服务端；
+        # 离线时跳过这道预检（读不到审阅），重放时服务端仍会校验。
         if not self._single_user():
-            review = self.remote.get_review(review_id)
-            if actor == review.author:
+            try:
+                review = self.remote.get_review(review_id)
+            except CoordUnreachable:
+                review = None
+            if review is not None and actor == review.author:
                 raise ReviewError("审阅人不能是发起人本人")
-        return self.remote.decide_review(actor, review_id, verdict, note)
+        try:
+            return self.remote.decide_review(actor, review_id, verdict, note)
+        except CoordUnreachable as exc:
+            queued = self._queued(
+                "review.decide", actor, {"review_id": review_id, "verdict": verdict, "note": note}
+            )
+            if queued is None:
+                raise
+            raise queued from exc
 
     def get(self, review_id: str) -> Review:
         return self.remote.get_review(review_id)
 
     def list(self, status: str | None = None) -> list[Review]:
         return self.remote.list_reviews(status)
+
+
+# ---- 离线队列 ----
+
+
+@dataclass(frozen=True)
+class QueueEntry:
+    """离线队列里的一条写操作。status：pending（待重放）/ failed（服务端业务拒绝，保留供查看）。"""
+
+    id: str
+    action: str
+    actor: str
+    params: dict[str, Any]
+    created: str
+    status: str = "pending"
+    attempts: int = 0
+    last_error: str = ""
+    failed_at: str = ""
+
+    def target(self) -> str:
+        """操作对象：锁与发起审阅是资产 id，评论与结论是审阅 id。"""
+        return str(self.params.get("asset") or self.params.get("review_id") or "")
+
+    def summary(self) -> str:
+        """一行可读摘要：对象 + 原因 / 标题。"""
+        target = self.target()
+        if self.action == "lock.acquire":
+            reason = str(self.params.get("reason") or "")
+            return f"{target}（{reason}）" if reason else target
+        if self.action == "review.open":
+            title = str(self.params.get("title") or "")
+            return f"{target}（{title}）" if title else target
+        return target
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "action": self.action,
+            "actor": self.actor,
+            "params": dict(self.params),
+            "created": self.created,
+            "status": self.status,
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "failed_at": self.failed_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "QueueEntry":
+        params = raw.get("params")
+        return cls(
+            id=str(raw.get("id", "")),
+            action=str(raw.get("action", "")),
+            actor=str(raw.get("actor", "")),
+            params=dict(params) if isinstance(params, dict) else {},
+            created=str(raw.get("created", "")),
+            status=str(raw.get("status", "pending")),
+            attempts=int(raw.get("attempts", 0) or 0),
+            last_error=str(raw.get("last_error", "")),
+            failed_at=str(raw.get("failed_at", "")),
+        )
+
+
+@dataclass(frozen=True)
+class FlushItem:
+    """flush 的单条结果。outcome：ok（成功并移除）/ failed（业务拒绝，标记失败）/ pending（未处理，仍待重放）。"""
+
+    entry: QueueEntry
+    outcome: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class FlushResult:
+    items: list[FlushItem]
+    ok: int = 0
+    failed: int = 0
+    pending: int = 0
+    stopped: bool = False  # 中途停止（协调服务不可达 / 鉴权或服务端错误），其余保持 pending
+    reason: str = ""
+    dry_run: bool = False
+
+
+def _offline_message(entry: QueueEntry) -> str:
+    return (
+        f"协调服务不可达，已加入离线队列 {entry.id}：{entry.action} {entry.summary()}"
+        "（恢复后执行 zcwt coord flush 重放）"
+    )
+
+
+def _replay(remote: CoordRemote, entry: QueueEntry) -> Lock | Review:
+    """把一条队列操作发给协调服务；业务拒绝抛 LockError / ReviewError / PermissionDenied。"""
+    params = entry.params
+    actor = entry.actor
+    if entry.action == "lock.acquire":
+        return remote.acquire(str(params["asset"]), actor, str(params.get("reason", "")))
+    if entry.action == "lock.release":
+        return remote.release(str(params["asset"]), actor)
+    if entry.action == "review.open":
+        return remote.open_review(
+            actor,
+            str(params["asset"]),
+            str(params["from"]),
+            str(params["to"]),
+            str(params.get("title", "")),
+        )
+    if entry.action == "review.comment":
+        return remote.comment_review(actor, str(params["review_id"]), str(params["body"]))
+    if entry.action == "review.decide":
+        return remote.decide_review(
+            actor, str(params["review_id"]), str(params["verdict"]), str(params.get("note", ""))
+        )
+    raise CoordError(f"离线队列里有未知操作：{entry.action!r}")
+
+
+def _replay_detail(result: Lock | Review) -> str:
+    if isinstance(result, Lock):
+        return f"锁 {result.asset} 持有人 {result.owner}"
+    return f"审阅 {result.id}（{result.status}）"
+
+
+def _failed_entry(entry: QueueEntry, detail: str) -> QueueEntry:
+    """把条目标记为 failed（保留在队列里供查看，不再重放）。"""
+    return QueueEntry(
+        id=entry.id,
+        action=entry.action,
+        actor=entry.actor,
+        params=entry.params,
+        created=entry.created,
+        status="failed",
+        attempts=entry.attempts + 1,
+        last_error=detail,
+        failed_at=_now(),
+    )
+
+
+class OfflineQueue:
+    """本地离线队列（JSON 文件，不入库）：协调服务不可达时排队的锁 / 审阅写操作。
+
+    文件结构：{"version": 1, "next_id": N, "entries": [QueueEntry, ...]}；
+    先写临时文件再原子替换；进程内用互斥锁串行化。
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._mutex = threading.Lock()
+
+    def _load(self) -> dict[str, Any]:
+        if not self.path.is_file():
+            return {"version": QUEUE_VERSION, "next_id": 1, "entries": []}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CoordError(f"离线队列文件无法读取：{self.path}（{exc}）") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            raise CoordError(f"离线队列文件格式不合法：{self.path}")
+        data.setdefault("version", QUEUE_VERSION)
+        data.setdefault("next_id", len(data["entries"]) + 1)
+        return data
+
+    def _save(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        _atomic_write(self.path, payload.encode("utf-8"))
+
+    def entries(self) -> list[QueueEntry]:
+        with self._mutex:
+            return [QueueEntry.from_dict(raw) for raw in self._load()["entries"] if isinstance(raw, dict)]
+
+    def pending(self) -> list[QueueEntry]:
+        return [entry for entry in self.entries() if entry.status == "pending"]
+
+    def enqueue(self, action: str, actor: str, params: dict[str, Any]) -> QueueEntry:
+        """追加一条 pending 操作，返回入队后的条目（id 形如 q-0001）。"""
+        if action not in QUEUE_ACTIONS:
+            raise CoordError(f"未知的离线队列操作：{action!r}")
+        with self._mutex:
+            data = self._load()
+            number = int(data.get("next_id", 1) or 1)
+            entry = QueueEntry(
+                id=f"q-{number:04d}",
+                action=action,
+                actor=actor,
+                params=dict(params),
+                created=_now(),
+            )
+            data["next_id"] = number + 1
+            data["entries"].append(entry.to_dict())
+            self._save(data)
+            return entry
+
+    def clear(self, failed_only: bool = False) -> int:
+        """清空队列（failed_only 只清 failed 条目），返回清除的条数。"""
+        with self._mutex:
+            data = self._load()
+            entries = data["entries"]
+            if failed_only:
+                kept = [
+                    raw
+                    for raw in entries
+                    if not (isinstance(raw, dict) and raw.get("status") == "failed")
+                ]
+            else:
+                kept = []
+            removed = len(entries) - len(kept)
+            if removed:
+                data["entries"] = kept
+                self._save(data)
+            return removed
+
+    def flush(self, remote: CoordRemote, *, dry_run: bool = False) -> FlushResult:
+        """按入队顺序重放 pending 条目。
+
+        - 成功：移除条目；
+        - 业务拒绝（PermissionDenied / LockError / ReviewError / 缺参数）：标记 failed，继续后面的条目；
+        - 协调服务不可达或鉴权 / 服务端 / 协议错误（CoordUnreachable / CoordError）：停止，
+          该条与其余 pending 保持原样，修好后可再次 flush；
+        - dry_run：只列出将重放的条目，不改动队列。
+        """
+        with self._mutex:
+            data = self._load()
+            raw_entries = [raw for raw in data["entries"] if isinstance(raw, dict)]
+            entries = [QueueEntry.from_dict(raw) for raw in raw_entries]
+            if dry_run:
+                items = [
+                    FlushItem(entry, "pending", "（dry-run，未执行）")
+                    for entry in entries
+                    if entry.status == "pending"
+                ]
+                pending = sum(1 for entry in entries if entry.status == "pending")
+                return FlushResult(items=items, pending=pending, dry_run=True)
+            items: list[FlushItem] = []
+            remaining: list[dict[str, Any]] = []
+            ok = failed = 0
+            stopped = False
+            reason = ""
+            changed = False
+            for raw, entry in zip(raw_entries, entries):
+                if entry.status != "pending" or stopped:
+                    remaining.append(raw)
+                    continue
+                try:
+                    result = _replay(remote, entry)
+                except CoordUnreachable as exc:
+                    stopped, reason = True, str(exc)
+                    items.append(FlushItem(entry, "pending", reason))
+                    remaining.append(raw)
+                    continue
+                except (PermissionDenied, LockError, ReviewError, KeyError) as exc:
+                    failed += 1
+                    detail = f"条目缺少参数 {exc}" if isinstance(exc, KeyError) else str(exc)
+                    updated = _failed_entry(entry, detail)
+                    items.append(FlushItem(updated, "failed", detail))
+                    remaining.append(updated.to_dict())
+                    changed = True
+                    continue
+                except CoordError as exc:
+                    # 401 / 5xx / 协议错误 / 未知操作：环境或数据问题，停止并保留 pending
+                    stopped, reason = True, str(exc)
+                    items.append(FlushItem(entry, "pending", reason))
+                    remaining.append(raw)
+                    continue
+                ok += 1
+                items.append(FlushItem(entry, "ok", _replay_detail(result)))
+                changed = True
+            data["entries"] = remaining
+            if changed:
+                self._save(data)
+            pending = sum(1 for raw in remaining if raw.get("status") == "pending")
+            return FlushResult(
+                items=items, ok=ok, failed=failed, pending=pending, stopped=stopped, reason=reason
+            )
 
 
 # ---- 服务端 ----

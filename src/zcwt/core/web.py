@@ -1363,8 +1363,9 @@ class _WebHandler(BaseHTTPRequestHandler):
         配置了协调服务时：协调服务支持每用户登录令牌（`/v1/auth` 的 `user_tokens`）且调用者用个人令牌登录，
         就用调用者的个人令牌访问协调服务（协调服务独立校验令牌，操作者由令牌绑定）；
         否则沿用共享的协调令牌 + `X-ZCWT-Actor`。
+        仓库服务是多用户共享进程：不启用离线队列（offline=False），协调服务不可达时写操作直接返回 502。
         """
-        repo = Repo(self.state.root, actor=actor, coord=self.state.coord)
+        repo = Repo(self.state.root, actor=actor, coord=self.state.coord, offline=False)
         base = self.state.repo.coord_remote
         if base is not None and repo.coord_remote is not None:
             repo.coord_remote.token = base.token

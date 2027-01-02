@@ -446,6 +446,8 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 - 协调服务不可达：列表接口**仍返回 200**，`locks` / `reviews` 为空列表并附 `error`（如「无法连接协调服务 …」），
   **不回退**到本地文件，避免把两份状态混在一起；网页会把 `error` 显示在对应面板。
 - 协调服务不可达时，写操作与单条查询（`GET /api/locks/<asset>`、`GET /api/reviews/<id>`）返回 502 `coord_error`。
+  仓库服务是多用户共享进程，**不启用离线队列**（`Repo(..., offline=False)`）：写操作不会写入服务器上的队列文件；
+  离线排队是 CLI / 库层（`Repo(coord=...)` 默认启用）的能力，见 `platform.md` 第 6.4 节。
 
 ## 6. 限制
 

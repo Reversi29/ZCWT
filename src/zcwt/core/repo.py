@@ -9,6 +9,7 @@
     .zcwt/cas/                       本地 CAS（被 .gitignore 忽略）
     .zcwt/locks.json                 本地锁表（指定协调服务后改由服务端持有）
     .zcwt/reviews.json               本地审阅表（指定协调服务后改由服务端持有）
+    .zcwt/coord-queue.json           协调服务离线队列（协调服务不可达时排队的写操作）
 
 资产分两种：
 - 配方资产（commit_asset）：recipe.json + snapshot.zcwt，diff 走 IR 语义 diff；
@@ -26,7 +27,15 @@ from pathlib import Path
 from typing import Any
 
 from zcwt.core.cas import CasStore, CorruptBlobError
-from zcwt.core.coord import COORD_ENV, TOKEN_ENV, CoordRemote, RemoteLockManager, RemoteReviewManager
+from zcwt.core.coord import (
+    COORD_ENV,
+    TOKEN_ENV,
+    CoordRemote,
+    CoordUnreachable,
+    OfflineQueue,
+    RemoteLockManager,
+    RemoteReviewManager,
+)
 from zcwt.core.locks import Lock, LockError, LockManager
 from zcwt.core.permissions import MEMBERS_FILE, Policy
 from zcwt.core.registry import TypeRegistry, default_registry
@@ -90,7 +99,11 @@ class Repo:
         registry: TypeRegistry | None = None,
         actor: str | None = None,
         coord: str | None = None,
+        offline: bool = True,
     ) -> None:
+        """offline：协调服务不可达时是否把锁 / 审阅写操作加入本地离线队列（.zcwt/coord-queue.json）。
+        共享进程（如仓库服务）传 False，离线时直接报错而不是写入服务器上的队列文件。
+        """
         self.root = Path(root).resolve()
         if not (self.root / ".git").exists():
             raise RepoError(f"{self.root} 不是 ZCWT 仓库（缺少 .git）")
@@ -101,10 +114,13 @@ class Repo:
         # 协调服务：指定后锁与审阅读写远端共享状态；未指定时用本地 .zcwt/*.json
         coord_url = coord or os.environ.get(COORD_ENV) or None
         self.coord_remote: CoordRemote | None = None
+        self.offline_queue: OfflineQueue | None = None
         self.locks_store: LockManager | RemoteLockManager
         if coord_url:
             self.coord_remote = CoordRemote(coord_url, token=os.environ.get(TOKEN_ENV) or None)
-            self.locks_store = RemoteLockManager(self.coord_remote, self.actor)
+            if offline:
+                self.offline_queue = OfflineQueue(self.root / ".zcwt" / "coord-queue.json")
+            self.locks_store = RemoteLockManager(self.coord_remote, self.actor, self.offline_queue)
         else:
             self.locks_store = LockManager(self.root / ".zcwt" / "locks.json")
 
@@ -162,7 +178,11 @@ class Repo:
         return self.locks_store.acquire(asset_id, self.actor, reason)
 
     def unlock_asset(self, asset_id: str) -> Lock:
-        lock = self.locks_store.get(asset_id)
+        try:
+            lock = self.locks_store.get(asset_id)
+        except CoordUnreachable:
+            # 离线：读不到锁表，跳过本地预检（持有人 / unlock.any），由 release 入队、重放时服务端校验
+            return self.locks_store.release(asset_id)
         if lock is None:
             raise LockError(f"资产 {asset_id} 未锁定")
         if lock.owner != self.actor:
@@ -175,7 +195,7 @@ class Repo:
     def reviews(self) -> ReviewManager | RemoteReviewManager:
         """审阅表：默认本地 .zcwt/reviews.json；配置了协调服务时读写远端共享审阅。"""
         if self.coord_remote is not None:
-            return RemoteReviewManager(self.coord_remote, self.policy)
+            return RemoteReviewManager(self.coord_remote, self.policy, self.offline_queue)
         return ReviewManager(self.root / ".zcwt" / "reviews.json", self.policy)
 
     def commit_asset(self, asset_id: str, recipe: dict[str, Any], kernel: Kernel, message: str) -> CommitInfo:

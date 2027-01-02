@@ -204,9 +204,46 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=alice ZCWT_CAS_TOKEN=<alice �
   zcwt lock acquire doc --reason "编辑中"
 ```
 
-### 6.4 限制
+### 6.4 离线队列
 
-- 协调服务是单点：连不上时锁 / 审阅操作直接失败（不会退回本地文件，避免两份状态分叉）；没有离线队列与自动重试。
+协调服务暂时连不上时，锁与审阅的**写操作**不再直接失败，而是按入队顺序记在本地
+`.zcwt/coord-queue.json`（**不入库**），服务恢复后重放。**离线不会假装成功**：入队的操作当时并没有执行，
+队列文件是唯一记录；读操作（`lock list`、`review list / show`、提交前的锁检查、`merge --review` 的审阅门禁）
+离线时仍直接报错。
+
+- 实现：`src/zcwt/core/coord.py`（`CoordUnreachable`、`OfflineQueued`、`OfflineQueue`、`QueueEntry`、`FlushResult`）。
+  连接失败 / 超时抛 `CoordUnreachable`（`CoordError` 子类）；HTTP 业务错误（401 / 403 / 404 / 409）不算不可达。
+- 入队范围（只在 `CoordUnreachable` 时触发）：
+  `lock acquire`（`lock.acquire`）、`lock release`（`lock.release`）、`review open`（`review.open`）、
+  `review comment`（`review.comment`）、`review decide`（`review.decide`）。
+  本地校验（RBAC、结论合法、评论非空）仍在入队之前；离线读不到锁表 / 审阅时跳过两道本地预检
+  （解锁的持有人 / `unlock.any` 判定、结论的「审阅人不得是发起人」），由服务端在重放时校验。
+- 条目：`id`（`q-0001` 递增）、`action`、`actor`（入队时的操作者）、`params`、`created`、`status`
+  （`pending` / `failed`）、`attempts`、`last_error`、`failed_at`。同一仓库的队列不分用户，按入队顺序重放。
+- 重放（`zcwt coord flush`，需要 `--coord` / `ZCWT_COORD_REMOTE`）：按入队顺序逐条发给协调服务——
+  - 成功 → 移除条目；
+  - 业务拒绝（403 / 409 / 400，如「已被 alice 锁定」「审阅已结束」）→ 标记 `failed` 并**继续**后面的条目；
+  - 协调服务仍不可达，或鉴权失败（401）、服务端 / 协议错误 → **停止**，该条与其余保持 `pending`，修好后可再 `flush`。
+- `Repo(coord=...)` 默认启用离线队列（`offline=True`）；仓库服务等共享进程传 `offline=False`，离线时写操作直接 502，
+  不写入服务器上的队列文件。
+- 已知限制：`review open` 入队后拿不到服务端分配的审阅 id，所以 `review comment / decide` 只能引用**已经存在**的审阅
+  （离线时无法对「刚离线发起的审阅」评论 / 结论，`flush` 后再操作）；重放不是服务端幂等——「服务端已处理但响应丢失」
+  时重试 `review open` 可能重复发起审阅（`lock acquire / release` 幂等）；队列只防进程内并发，多进程同时 `flush` 没有文件锁；
+  `failed` 条目保留在队列里供查看，需 `zcwt coord clear --failed` 清除。
+
+```sh
+# 服务不可达时：写操作自动入队（退出码 0，输出给出队列 id）
+zcwt --coord http://127.0.0.1:8787 lock acquire doc --reason "编辑中"   # → 已加入离线队列 q-0001 …
+zcwt coord queue                    # 查看队列（本地模式也能看）
+zcwt --coord http://127.0.0.1:8787 coord flush --dry-run   # 只列出将重放的操作
+zcwt --coord http://127.0.0.1:8787 coord flush             # 重放；全部成功退出码 0，有失败或仍待处理退出码 1
+zcwt coord clear [--failed]         # 清空队列 / 只清失败条目
+```
+
+### 6.5 限制
+
+- 协调服务是单点：连不上时读操作直接失败（不会退回本地文件，避免两份状态分叉）；写操作可进本地离线队列，
+  但需要手动 `zcwt coord flush` 重放，没有自动重试与后台同步（见 6.4）。
 - 状态是服务端目录里的两个 JSON 文件，没有备份 / 审计 / 保留期限；审阅 id 在同一协调目录内递增。
 - 每用户令牌是静态 Bearer 令牌：无密码登录、无会话过期、无失败限流；协调服务没有自己的用户管理命令，
   需用仓库的 `zcwt user add/rotate/remove` 写同一份 `users.json`（或复制过去）；按 mtime 热重载。
