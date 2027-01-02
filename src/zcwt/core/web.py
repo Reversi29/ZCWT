@@ -214,6 +214,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .model-svg .face-left{fill:rgba(47,111,235,.13);stroke:var(--accent);stroke-width:1.5}
 .model-svg .face-right{fill:rgba(47,111,235,.05);stroke:var(--accent);stroke-width:1.5}
 .model-svg .face-chamfer{fill:rgba(47,111,235,.19);stroke:var(--accent);stroke-width:1.5}
+.model-svg .face-fillet{fill:rgba(47,111,235,.19);stroke:var(--accent);stroke-width:1.5}
 .model-svg .hidden{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
 .model-svg .axis{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
 .model-svg .equator{fill:none;stroke:var(--accent);stroke-width:1.2}
@@ -723,12 +724,14 @@ async function loadPreview(detail, box) {
         box_with_hole: renderBoxWithHole,
         chamfered_cylinder: renderChamferedCylinder,
         chamfered_box: renderChamferedBox,
+        filleted_cylinder: renderFilletedCylinder,
+        filleted_box: renderFilletedBox,
       }[model.shape];
       if (node) {
         box.replaceChildren(node(model));
         return;
       }
-      box.replaceChildren(el("p", { class: "muted" }, "该配方暂无内嵌预览（目前只支持单草图 + feature.extrude 的圆柱 / 长方体，单草图 + feature.revolve 的球 / 圆环 / 圆管 / 圆柱，以及演示内核可解析的倒角（feature.chamfer）与布尔（bool.union 叠放 / bool.cut 通孔 / bool.intersect 求交）多特征配方）。"));
+      box.replaceChildren(el("p", { class: "muted" }, "该配方暂无内嵌预览（目前只支持单草图 + feature.extrude 的圆柱 / 长方体，单草图 + feature.revolve 的球 / 圆环 / 圆管 / 圆柱，以及演示内核可解析的倒角（feature.chamfer）/ 圆角（feature.fillet）与布尔（bool.union 叠放 / bool.cut 通孔 / bool.intersect 求交）多特征配方）。"));
       return;
     }
     const p = await api(assetPath(detail.id, "preview"));
@@ -833,6 +836,20 @@ function chamferSpec(base, size) {
   return null;
 }
 
+function filletSpec(base, radius) {
+  // 圆角（规则与演示内核 _fillet 一致）：圆柱圆角上圆边 → 圆角圆柱；长方体圆角四条竖边 → 圆角长方体；
+  // 半径过大或其他类型的实体（内核报错）返回 null
+  if (base.shape === "cylinder") {
+    if (radius >= base.radius - 1e-9 || radius >= base.height - 1e-9) return null;
+    return { shape: "filleted_cylinder", radius: base.radius, height: base.height, fillet: radius };
+  }
+  if (base.shape === "box") {
+    if (radius >= Math.min(base.width, base.height) / 2 - 1e-9) return null;
+    return { shape: "filleted_box", width: base.width, height: base.height, depth: base.depth, fillet: radius };
+  }
+  return null;
+}
+
 function booleanSpec(op, a, b) {
   // 布尔（规则与演示内核 _union / _cut / _intersect 一致）；内核会拒绝的组合返回 null。
   // 演示内核里拉伸 / 旋转得到的实体都同轴：并 = b 叠在 a 上面；差 = 同轴圆柱打通孔（工具高 ≥ 基体高、孔在基体内部）；
@@ -879,7 +896,7 @@ function booleanSpec(op, a, b) {
 
 function recipeSpec(recipe) {
   // 按节点顺序求值（与演示内核 CylinderKernel.execute 的规则一致），返回输出节点的几何 spec：
-  // 支持 sketch.circle / sketch.rectangle、feature.extrude / feature.revolve、feature.chamfer、bool.union / bool.cut / bool.intersect；
+  // 支持 sketch.circle / sketch.rectangle、feature.extrude / feature.revolve、feature.chamfer / feature.fillet、bool.union / bool.cut / bool.intersect；
   // 遇到不支持的算子或不合法参数（内核会报错的配方）返回 null——内核会拒绝的配方不画。
   if (!recipe || !Array.isArray(recipe.nodes)) return null;
   const shapes = {};
@@ -911,6 +928,10 @@ function recipeSpec(recipe) {
       const base = inputs.length === 1 ? shapes[inputs[0]] : null;
       const size = paramValue(recipe, p.size);
       if (solid(base) && positive(size)) spec = chamferSpec(base, size);
+    } else if (node.op === "feature.fillet") {
+      const base = inputs.length === 1 ? shapes[inputs[0]] : null;
+      const radius = paramValue(recipe, p.radius);
+      if (solid(base) && positive(radius)) spec = filletSpec(base, radius);
     } else if (node.op === "bool.union" || node.op === "bool.cut" || node.op === "bool.intersect") {
       const a = inputs.length === 2 ? shapes[inputs[0]] : null, b = inputs.length === 2 ? shapes[inputs[1]] : null;
       if (solid(a) && solid(b)) spec = booleanSpec(node.op, a, b);
@@ -925,7 +946,7 @@ function recipeSpec(recipe) {
 }
 
 function modelFromRecipe(recipe) {
-  // 配方 → 渲染模型：单草图 + 拉伸 / 旋转的两节点配方，以及带 feature.chamfer / bool.union / bool.cut / bool.intersect 的多特征配方
+  // 配方 → 渲染模型：单草图 + 拉伸 / 旋转的两节点配方，以及带 feature.chamfer / feature.fillet / bool.union / bool.cut / bool.intersect 的多特征配方
   const spec = recipeSpec(recipe);
   if (!spec) return null;
   const units = (recipe.asset && recipe.asset.units) || "";
@@ -933,6 +954,8 @@ function modelFromRecipe(recipe) {
   if (spec.shape === "cylinder") return { shape: "cylinder", r: spec.radius, h: spec.height, units };
   if (spec.shape === "chamfered_cylinder") return { shape: "chamfered_cylinder", r: spec.radius, h: spec.height, c: spec.chamfer, units };
   if (spec.shape === "chamfered_box") return { shape: "chamfered_box", w: spec.width, h: spec.height, d: spec.depth, c: spec.chamfer, units };
+  if (spec.shape === "filleted_cylinder") return { shape: "filleted_cylinder", r: spec.radius, h: spec.height, f: spec.fillet, units };
+  if (spec.shape === "filleted_box") return { shape: "filleted_box", w: spec.width, h: spec.height, d: spec.depth, f: spec.fillet, units };
   if (spec.shape === "sphere") return { shape: "sphere", r: spec.radius, units };
   if (spec.shape === "torus") return { shape: "torus", R: spec.major_radius, r: spec.minor_radius, units };
   if (spec.shape === "tube") return { shape: "tube", outer: spec.outer_radius, inner: spec.inner_radius, h: spec.height, units };
@@ -1493,12 +1516,13 @@ function renderChamferedCylinder(model) {
     d: "M " + f(cx - rx) + " " + f(cyBase) + " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx + rx) + " " + f(cyBase),
   }));
   // 柱身 + 圆台：左侧轮廓（圆台斜线 → 柱身竖线）+ 顶面椭圆前半弧 + 右侧轮廓 + 底面可见前半弧
+  // （前半弧从右端 (cx + rx) 走到左端：sweep = 1 才经过底面圆心下方；sweep = 0 会画成被遮挡的后半弧）
   svg.append(svgEl("path", {
     class: "body",
     d: "M " + f(cx - rx) + " " + f(cyEdge) + " L " + f(cx - rtx) + " " + f(cyTop) +
        " A " + f(rtx) + " " + f(rty) + " 0 0 0 " + f(cx + rtx) + " " + f(cyTop) +
        " L " + f(cx + rx) + " " + f(cyEdge) + " L " + f(cx + rx) + " " + f(cyBase) +
-       " A " + f(rx) + " " + f(ry) + " 0 0 0 " + f(cx - rx) + " " + f(cyBase) + " Z",
+       " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx - rx) + " " + f(cyBase) + " Z",
   }));
   svg.append(svgEl("ellipse", { class: "top", cx: f(cx), cy: f(cyTop), rx: f(rtx), ry: f(rty) }));
   // 高度标注：左侧尺寸线
@@ -1516,6 +1540,167 @@ function renderChamferedCylinder(model) {
   svg.append(svgEl("text", { x: f(cx + rx + 8), y: f((cyTop + cyEdge) / 2), "text-anchor": "start", "dominant-baseline": "middle" }, "c = " + f(c) + unit));
   return el("div", { class: "preview-model" }, svg,
     el("div", { class: "caption" }, "配方模型预览（倒角圆柱）：r = " + f(r) + "，h = " + f(h) + "，倒角 c = " + f(c) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图（倒角上圆边）"));
+}
+
+function renderFilletedBox(model) {
+  // 圆角长方体（长方体四条竖边圆角，feature.fillet）：与长方体相同的等轴测投影（相机在 +x +y +z 方向），
+  // 横截面是四角内缩为半径 f 圆弧的圆角矩形。可见面：左面（y = +h/2，x 从 −w/2 + f 到 w/2 − f）、
+  // 右面（x = +w/2，y 从 −h/2 + f 到 h/2 − f）、(+x, +y) 角整段圆角面（1/4 圆柱面，法向都朝向相机）、
+  // (+x, −y) 角与 (−x, +y) 角朝向相机的半段圆角面（以投影轮廓线为界），以及顶面（圆角矩形）。
+  // 圆弧用折线近似；被遮挡的底边用虚线；标注 w / h / d 与圆角半径 f
+  const { w, h, d, units } = model;
+  const fr = model.f;
+  const X = w / 2, Y = h / 2;
+  const c30 = Math.cos(Math.PI / 6), s30 = Math.sin(Math.PI / 6);
+  const P = (x, y, z) => [(x - y) * c30, (x + y) * s30 - z];
+  const N = 8;   // 每段 1/4 圆弧的折线段数
+  // 四个圆角圆弧（自 (+x, −y) 角起绕截面一周）：圆心 (cx, cy)、角度 a0 → a1（弧度）
+  const corners = [
+    [X - fr, -Y + fr, -Math.PI / 2, 0],
+    [X - fr, Y - fr, 0, Math.PI / 2],
+    [-X + fr, Y - fr, Math.PI / 2, Math.PI],
+    [-X + fr, -Y + fr, Math.PI, Math.PI * 1.5],
+  ];
+  // 圆角圆弧上的点（世界坐标 xy）；z 为高度，缺省 0
+  const arc = (c, a0, a1, z) => {
+    const pts = [];
+    for (let i = 0; i <= N; i++) {
+      const t = a0 + (a1 - a0) * i / N;
+      pts.push(P(c[0] + fr * Math.cos(t), c[1] + fr * Math.sin(t), z || 0));
+    }
+    return pts;
+  };
+  const outline = corners.flatMap((c) => arc(c, c[2], c[3], 0));   // 截面边界（z = 0）
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const [x, y] of outline) for (const z of [0, d]) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y - z); maxY = Math.max(maxY, y - z);
+  }
+  const padL = 56, padR = 64, padT = 26, padB = 40;
+  const k = Math.min(340 / (maxX - minX + padL + padR), 300 / (maxY - minY + padT + padB));
+  const width = Math.round((maxX - minX) * k + padL + padR);
+  const height = Math.round((maxY - minY) * k + padT + padB);
+  const S = (p) => [padL + (p[0] - minX) * k, padT + (p[1] - minY) * k];
+  const f = (v) => String(Math.round(v * 10) / 10);
+  const pt = (p) => f(S(p)[0]) + " " + f(S(p)[1]);
+  const poly = (...pts) => "M " + pts.map(pt).join(" L ") + " Z";
+  const mid = (a, b) => [(S(a)[0] + S(b)[0]) / 2, (S(a)[1] + S(b)[1]) / 2];
+  const unit = unitsOf(model);
+  const svg = svgEl("svg", {
+    class: "model-svg",
+    viewBox: "0 0 " + width + " " + height,
+    width,
+    height,
+    role: "img",
+    "aria-label": "圆角长方体预览 w=" + f(w) + " h=" + f(h) + " d=" + f(d) + " f=" + f(fr),
+  });
+  svg.append(svgEl("title", {}, "圆角长方体 w=" + f(w) + unit + " h=" + f(h) + unit + " d=" + f(d) + unit + " 圆角 f=" + f(fr) + unit));
+  // 被遮挡的底边：从 (+x, −y) 角的轮廓切点起，沿 (+x, −y) 角后半段圆弧 → 平边 y = −Y → (−x, −y) 角整段圆弧
+  // → 平边 x = −X → (−x, +y) 角后半段圆弧（到左侧轮廓切点止）
+  svg.append(svgEl("path", {
+    class: "hidden",
+    d: "M " + arc(corners[0], -Math.PI / 4, -Math.PI / 2, 0).concat(
+      arc(corners[3], 1.5 * Math.PI, Math.PI, 0), arc(corners[2], Math.PI, 0.75 * Math.PI, 0)).map(pt).join(" L "),
+  }));
+  // 可见面：左面（y = +Y）、右面（x = +X）
+  svg.append(svgEl("path", { class: "face-left", d: poly(P(-X + fr, Y, 0), P(X - fr, Y, 0), P(X - fr, Y, d), P(-X + fr, Y, d)) }));
+  svg.append(svgEl("path", { class: "face-right", d: poly(P(X, -Y + fr, 0), P(X, Y - fr, 0), P(X, Y - fr, d), P(X, -Y + fr, d)) }));
+  // 圆角面：下沿弧（z = 0）接上沿弧（z = d，反向）围成闭合区域
+  const band = (c, a0, a1) => poly(...arc(c, a0, a1, 0), ...arc(c, a1, a0, d));
+  svg.append(svgEl("path", { class: "face-fillet", d: band(corners[1], 0, Math.PI / 2) }));                       // (+x, +y) 角整段
+  svg.append(svgEl("path", { class: "face-fillet", d: band(corners[0], -Math.PI / 4, 0) }));                       // (+x, −y) 角朝向相机的半段
+  svg.append(svgEl("path", { class: "face-fillet", d: band(corners[2], Math.PI / 2, 0.75 * Math.PI) }));           // (−x, +y) 角朝向相机的半段
+  // 顶面（圆角矩形）
+  svg.append(svgEl("path", { class: "face-top", d: poly(...corners.flatMap((c) => arc(c, c[2], c[3], d))) }));
+  // 尺寸标注：w 沿左面底边（向外侧左下方），h 沿右面底边（向右下方），d 在 (+x, +y − f) 竖边右侧，f 在 (+x, +y) 角圆角面左侧
+  const mw = mid(P(-X + fr, Y, 0), P(X - fr, Y, 0)), mh = mid(P(X, -Y + fr, 0), P(X, Y - fr, 0));
+  const md = mid(P(X, Y - fr, 0), P(X, Y - fr, d));
+  const mf = S(P(X - fr + fr * Math.cos(Math.PI / 4), Y - fr + fr * Math.sin(Math.PI / 4), d / 2));
+  svg.append(svgEl("text", { x: f(mw[0] - 8), y: f(mw[1] + 18), "text-anchor": "end" }, "w = " + f(w) + unit));
+  svg.append(svgEl("text", { x: f(mh[0] + 8), y: f(mh[1] + 18), "text-anchor": "start" }, "h = " + f(h) + unit));
+  svg.append(svgEl("text", { x: f(md[0] + 10), y: f(md[1] - 8), "text-anchor": "start", "dominant-baseline": "middle" }, "d = " + f(d) + unit));
+  svg.append(svgEl("text", { x: f(mf[0] - 12), y: f(mf[1] + 4), "text-anchor": "end", "dominant-baseline": "middle" }, "f = " + f(fr) + unit));
+  return el("div", { class: "preview-model" }, svg,
+    el("div", { class: "caption" }, "配方模型预览（圆角长方体）：w = " + f(w) + "，h = " + f(h) + "，d = " + f(d) + "，圆角半径 f = " + f(fr) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图（圆角四条竖边）"));
+}
+
+function renderFilletedCylinder(model) {
+  // 圆角圆柱（feature.fillet 圆角上圆边）：与圆柱相同的等轴测投影。柱身（半径 r）画到 z = h − f，
+  // 其上是 1/4 圆环面（表面半径从 r 平滑收为 r − f，高度从 h − f 升到 h，与柱身相切），顶面缩为半径 r − f 的椭圆；
+  // 标注 h、r（z = h − f 处的圆）与圆角半径 f
+  const { r, h, units } = model;
+  const fr = model.f;
+  const rx0 = r * Math.cos(Math.PI / 6) * Math.SQRT2;
+  const ry0 = r * Math.sin(Math.PI / 6) * Math.SQRT2;
+  const padL = 90, padR = 90, padT = 30, padB = 14;
+  const w0 = 2 * rx0, h0 = h + 2 * ry0;
+  const k = Math.min(340 / (w0 + padL + padR), 300 / (h0 + padT + padB));
+  const rx = rx0 * k, ry = ry0 * k, H = h * k, F = fr * k;
+  const rtx = rx * (r - fr) / r, rty = ry * (r - fr) / r;   // 顶面椭圆（半径 r − f）
+  const width = Math.round(w0 * k + padL + padR);
+  const height = Math.round(h0 * k + padT + padB);
+  const cx = padL + rx;
+  const cyTop = padT + rty;         // 顶面圆心 y
+  const cyEdge = cyTop + F;         // 圆角带下沿（半径 r，z = h − f）圆心 y
+  const cyBase = cyTop + H;         // 底面圆心 y
+  const f = (v) => String(Math.round(v * 10) / 10);
+  const unit = unitsOf(model);
+  const svg = svgEl("svg", {
+    class: "model-svg",
+    viewBox: "0 0 " + width + " " + height,
+    width,
+    height,
+    role: "img",
+    "aria-label": "圆角圆柱预览 r=" + f(r) + " h=" + f(h) + " f=" + f(fr),
+  });
+  svg.append(svgEl("title", {}, "圆角圆柱 r=" + f(r) + unit + " h=" + f(h) + unit + " 圆角 f=" + f(fr) + unit));
+  // 被遮挡的底面后半弧
+  svg.append(svgEl("path", {
+    class: "hidden",
+    d: "M " + f(cx - rx) + " " + f(cyBase) + " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx + rx) + " " + f(cyBase),
+  }));
+  // 柱身：左竖线 + 底面可见前半弧 + 右竖线 + 上沿（z = h − f 处半径 r 的圆的前半弧，与圆角带相切）
+  svg.append(svgEl("path", {
+    class: "body",
+    d: "M " + f(cx - rx) + " " + f(cyEdge) + " L " + f(cx - rx) + " " + f(cyBase) +
+       " A " + f(rx) + " " + f(ry) + " 0 0 0 " + f(cx + rx) + " " + f(cyBase) +
+       " L " + f(cx + rx) + " " + f(cyEdge) + " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx - rx) + " " + f(cyEdge) + " Z",
+  }));
+  // 圆角带轮廓：高度 z = h − f + f·sinφ（φ 从 0 到 π/2），该处表面半径 r − f + f·cosφ，
+  // 投影椭圆的半轴按半径等比缩放；φ = 0 是圆角带下沿（半径 r），φ = π/2 是顶面（半径 r − f）
+  const NS = 12;
+  const flank = (side) => {
+    const pts = [];
+    for (let i = 0; i <= NS; i++) {
+      const phi = Math.PI / 2 * i / NS;
+      const rho = r - fr + fr * Math.cos(phi);
+      pts.push([cx + side * rx * rho / r, cyEdge - F * Math.sin(phi)]);
+    }
+    return pts;
+  };
+  const flankPts = (pts) => pts.map((p) => f(p[0]) + " " + f(p[1])).join(" L ");
+  // 圆角带：右轮廓（下 → 上）+ 顶面前半弧（右 → 左）+ 左轮廓（上 → 下）+ 下沿前半弧（左 → 右，与柱身分界的相切线）
+  svg.append(svgEl("path", {
+    class: "face-fillet",
+    d: "M " + flankPts(flank(1)) + " A " + f(rtx) + " " + f(rty) + " 0 0 1 " + f(cx - rtx) + " " + f(cyTop) +
+       " L " + flankPts(flank(-1).reverse()) + " A " + f(rx) + " " + f(ry) + " 0 0 0 " + f(cx + rx) + " " + f(cyEdge) + " Z",
+  }));
+  svg.append(svgEl("ellipse", { class: "top", cx: f(cx), cy: f(cyTop), rx: f(rtx), ry: f(rty) }));
+  // 高度标注：左侧尺寸线
+  const dx = cx - rx - 20;
+  svg.append(svgEl("path", {
+    class: "dim",
+    d: "M " + f(dx) + " " + f(cyTop) + " L " + f(dx) + " " + f(cyBase) +
+       " M " + f(dx - 5) + " " + f(cyTop) + " L " + f(dx + 5) + " " + f(cyTop) +
+       " M " + f(dx - 5) + " " + f(cyBase) + " L " + f(dx + 5) + " " + f(cyBase),
+  }));
+  svg.append(svgEl("text", { x: f(dx - 6), y: f(cyTop + H / 2), "text-anchor": "end", "dominant-baseline": "middle" }, "h = " + f(h) + unit));
+  // 半径 r：z = h − f 处（圆角带下沿）圆心到外椭圆右端；圆角 f：右侧圆角带轮廓旁
+  svg.append(svgEl("path", { class: "dim", d: "M " + f(cx) + " " + f(cyEdge) + " L " + f(cx + rx) + " " + f(cyEdge) }));
+  svg.append(svgEl("text", { x: f(cx + rx / 2), y: f(cyEdge + 15), "text-anchor": "middle" }, "r = " + f(r) + unit));
+  svg.append(svgEl("text", { x: f(cx + rx + 8), y: f((cyTop + cyEdge) / 2), "text-anchor": "start", "dominant-baseline": "middle" }, "f = " + f(fr) + unit));
+  return el("div", { class: "preview-model" }, svg,
+    el("div", { class: "caption" }, "配方模型预览（圆角圆柱）：r = " + f(r) + "，h = " + f(h) + "，圆角半径 f = " + f(fr) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图（圆角上圆边）"));
 }
 
 function unitsOf(model) {

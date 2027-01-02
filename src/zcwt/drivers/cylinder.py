@@ -33,6 +33,12 @@
   长方体 → 倒角长方体（chamfered_box，倒角四条竖边：横截面为切去四个直角的正八边形）。
   要求 c > 0 且 c 小于圆柱半径、小于圆柱高（长方体：小于短边的一半）；其他输入报错。
   对应 chamfered_cylinder_ir() / chamfered_box_ir() 构造的配方。
+- 圆角（M8.17）：feature.fillet 需要一个圆柱或长方体输入（inputs = [s]），params = {"radius": f}，圆角边由基本体类型决定：
+  圆柱 → 圆角圆柱（filleted_cylinder，圆角上圆边：半径 r 的柱身到 z = h − f，其上是以 (r − f, h − f) 为圆心、
+  半径 f 的 1/4 圆环面，顶面缩为半径 r − f 的圆）；
+  长方体 → 圆角长方体（filleted_box，圆角四条竖边：横截面为四角内缩为半径 f 圆弧的圆角矩形）。
+  要求 f > 0 且 f 小于圆柱半径、小于圆柱高（长方体：小于短边的一半）；其他输入报错。
+  对应 filleted_cylinder_ir() / filleted_box_ir() 构造的配方。
 """
 
 from __future__ import annotations
@@ -310,6 +316,40 @@ def chamfered_box_ir(
     return doc
 
 
+def filleted_cylinder_ir(radius: float, height: float, fillet: float, asset_id: str = "fillet-001") -> dict[str, Any]:
+    """构造圆角圆柱的配方 IR：圆柱配方（cylinder_ir）再加一个 feature.fillet（radius = fillet，圆角上圆边）。"""
+    doc = cylinder_ir(radius, height, asset_id=asset_id)
+    doc["asset"]["name"] = "圆角圆柱"
+    doc["nodes"].append(
+        {
+            "id": "n3",
+            "op": "feature.fillet",
+            "inputs": ["n2"],
+            "params": {"radius": fillet},
+            "meta": {"label": "圆角"},
+        }
+    )
+    doc["output"] = "n3"
+    return doc
+
+
+def filleted_box_ir(width: float, height: float, depth: float, fillet: float, asset_id: str = "fbox-001") -> dict[str, Any]:
+    """构造圆角长方体的配方 IR：长方体配方（box_ir）再加一个 feature.fillet（radius = fillet，圆角四条竖边）。"""
+    doc = box_ir(width, height, depth, asset_id=asset_id)
+    doc["asset"]["name"] = "圆角长方体"
+    doc["nodes"].append(
+        {
+            "id": "n3",
+            "op": "feature.fillet",
+            "inputs": ["n2"],
+            "params": {"radius": fillet},
+            "meta": {"label": "圆角"},
+        }
+    )
+    doc["output"] = "n3"
+    return doc
+
+
 def intersect_ir(
     left: dict[str, Any], right: dict[str, Any], asset_id: str = "inter-001", name: str = "求交"
 ) -> dict[str, Any]:
@@ -474,6 +514,27 @@ def _chamfer(node_id: str, base: dict[str, Any], size: float) -> dict[str, Any]:
     )
 
 
+def _fillet(node_id: str, base: dict[str, Any], radius: float) -> dict[str, Any]:
+    """圆角：圆柱圆角上圆边 → 圆角圆柱；长方体圆角四条竖边 → 圆角长方体。半径过大报错。"""
+    if base["shape"] == "cylinder":
+        r, h = base["radius"], base["height"]
+        if radius >= r - 1e-9:
+            raise ValueError(f"节点 {node_id} 的 feature.fillet 圆角半径 {radius:g} 必须小于圆柱半径 {r:g}")
+        if radius >= h - 1e-9:
+            raise ValueError(f"节点 {node_id} 的 feature.fillet 圆角半径 {radius:g} 必须小于圆柱高 {h:g}")
+        return {"shape": "filleted_cylinder", "radius": r, "height": h, "fillet": radius}
+    if base["shape"] == "box":
+        w, h, d = base["width"], base["height"], base["depth"]
+        if radius >= min(w, h) / 2 - 1e-9:
+            raise ValueError(
+                f"节点 {node_id} 的 feature.fillet 圆角半径 {radius:g} 必须小于长方体短边的一半 {min(w, h) / 2:g}"
+            )
+        return {"shape": "filleted_box", "width": w, "height": h, "depth": d, "fillet": radius}
+    raise ValueError(
+        f"节点 {node_id} 的 feature.fillet 需要一个圆柱或长方体输入（收到 {base['shape']}；演示内核只对这两种基本体圆角）"
+    )
+
+
 def _intersect(node_id: str, a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     """交运算：同轴基本体求交，结果取较小者（圆柱 ∩ 长方体 → 内切圆柱）。"""
     if a["shape"] == "cylinder" and b["shape"] == "cylinder":
@@ -506,7 +567,7 @@ def _intersect(node_id: str, a: dict[str, Any], b: dict[str, Any]) -> dict[str, 
 
 
 class CylinderKernel:
-    """纯 Python 演示内核：草图（圆 / 矩形）+ feature.extrude / feature.revolve、feature.chamfer，
+    """纯 Python 演示内核：草图（圆 / 矩形）+ feature.extrude / feature.revolve、feature.chamfer / feature.fillet，
     以及 bool.union / bool.cut / bool.intersect。"""
 
     name = "zcwt.kernel.cylinder"
@@ -517,6 +578,7 @@ class CylinderKernel:
             "feature.extrude",
             "feature.revolve",
             "feature.chamfer",
+            "feature.fillet",
             "bool.union",
             "bool.cut",
             "bool.intersect",
@@ -598,6 +660,15 @@ class CylinderKernel:
                 if isinstance(size, bool) or not isinstance(size, (int, float)) or size <= 0:
                     raise ValueError(f"节点 {node['id']} 的 size 不合法：{size!r}")
                 shapes[node["id"]] = _chamfer(node["id"], base, float(size))
+            elif op == "feature.fillet":
+                src = node.get("inputs", [])
+                base = shapes.get(src[0], {}) if len(src) == 1 else {}
+                if base.get("shape") not in ("cylinder", "box"):
+                    raise ValueError(f"节点 {node['id']} 的 feature.fillet 需要一个圆柱或长方体输入")
+                radius = self._resolve(p.get("radius"), params)
+                if isinstance(radius, bool) or not isinstance(radius, (int, float)) or radius <= 0:
+                    raise ValueError(f"节点 {node['id']} 的 radius 不合法：{radius!r}")
+                shapes[node["id"]] = _fillet(node["id"], base, float(radius))
             else:  # bool.union / bool.cut / bool.intersect
                 src = node.get("inputs", [])
                 if not isinstance(src, list) or len(src) != 2 or src[0] not in shapes or src[1] not in shapes:
@@ -774,6 +845,39 @@ def _solid(spec: dict[str, Any]) -> dict[str, Any]:
             "height": round(h, 6),
             "depth": round(d, 6),
             "chamfer": round(c, 6),
+            "volume": round(area * d, 6),
+            "surface_area": round(2 * area + perimeter * d, 6),
+            "bbox": [round(w, 6), round(h, 6), round(d, 6)],
+        }
+    if spec["shape"] == "filleted_cylinder":
+        # 圆角上圆边：被去除的是 [r − f, r] × [h − f, h] 正方形减去以 (r − f, h − f) 为圆心的 1/4 圆盘；
+        # 体积 = πr²h − 2π(r f²(1 − π/4) + f³(π/4 − 5/6))（2π∫∫x dA）；
+        # 表面积 = 直柱段 2πr(h − f) + 底圆 πr² + 顶圆 π(r − f)² + 圆角面 2π∫x ds = π² f(r − f) + 2π f²
+        r, h, f = spec["radius"], spec["height"], spec["fillet"]
+        removed = 2 * math.pi * (r * f * f * (1 - math.pi / 4) + f**3 * (math.pi / 4 - 5 / 6))
+        fillet_face = math.pi * math.pi * f * (r - f) + 2 * math.pi * f * f
+        return {
+            "shape": "filleted_cylinder",
+            "radius": round(r, 6),
+            "height": round(h, 6),
+            "fillet": round(f, 6),
+            "volume": round(math.pi * r * r * h - removed, 6),
+            "surface_area": round(
+                2 * math.pi * r * (h - f) + math.pi * r * r + math.pi * (r - f) ** 2 + fillet_face, 6
+            ),
+            "bbox": [round(2 * r, 6), round(2 * r, 6), round(h, 6)],
+        }
+    if spec["shape"] == "filleted_box":
+        # 圆角四条竖边：横截面是四角为半径 f 圆弧的圆角矩形；面积 = wh − (4 − π)f²，周长 = 2(w + h) − 8f + 2πf
+        w, h, d, f = spec["width"], spec["height"], spec["depth"], spec["fillet"]
+        area = w * h - (4 - math.pi) * f * f
+        perimeter = 2 * (w + h) - 8 * f + 2 * math.pi * f
+        return {
+            "shape": "filleted_box",
+            "width": round(w, 6),
+            "height": round(h, 6),
+            "depth": round(d, 6),
+            "fillet": round(f, 6),
             "volume": round(area * d, 6),
             "surface_area": round(2 * area + perimeter * d, 6),
             "bbox": [round(w, 6), round(h, 6), round(d, 6)],

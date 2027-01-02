@@ -33,6 +33,8 @@ from zcwt.drivers.cylinder import (
     chamfered_box_ir,
     chamfered_cylinder_ir,
     cylinder_ir,
+    filleted_box_ir,
+    filleted_cylinder_ir,
     intersect_ir,
     plate_ir,
     shaft_ir,
@@ -158,6 +160,9 @@ def test_page_served(web):
     # 倒角（feature.chamfer）与求交（bool.intersect）的求值规则与示意图
     assert "chamferSpec" in html and "renderChamferedCylinder" in html and "renderChamferedBox" in html
     assert "face-chamfer" in html and 'op === "bool.intersect"' in html and "chamfered_cylinder: renderChamferedCylinder" in html
+    # 圆角（feature.fillet）的求值规则与示意图
+    assert "filletSpec" in html and "renderFilletedCylinder" in html and "renderFilletedBox" in html
+    assert "face-fillet" in html and 'op === "feature.fillet"' in html and "filleted_cylinder: renderFilletedCylinder" in html
     assert 'p.preview === "pdf"' in html and 'el("iframe"' in html
     # 资产列表：搜索框、kind 过滤、分页按钮
     assert 'id="asset-q"' in html and 'id="asset-kind"' in html and 'id="asset-next"' in html
@@ -1945,6 +1950,22 @@ def test_preview_modes(repo, web):
     assert (snapshot["shape"], snapshot["radius"], snapshot["height"]) == ("cylinder", 8.0, 12.0)
     assert json.loads(repo.read_snapshot("chamfer-001"))["chamfer"] == 2.0
     assert json.loads(repo.read_snapshot("cbox-001"))["chamfer"] == 3.0
+
+    # 圆角（feature.fillet）配方：同样可提交、可重放，/preview 仍为 recipe / none
+    for asset, recipe in (
+        ("fillet-001", filleted_cylinder_ir(10, 20, 2)),
+        ("fbox-001", filleted_box_ir(40, 24, 16, 3)),
+    ):
+        repo.commit_asset(asset, recipe, CylinderKernel(), f"feat: {asset}")
+        status, data, _ = _call(web, f"/api/assets/{asset}/preview")
+        assert status == 200 and data["kind"] == "recipe" and data["preview"] == "none", asset
+        status, detail, _ = _call(web, f"/api/assets/{asset}")
+        assert status == 200 and detail["recipe"] == recipe, asset
+        assert [n["op"] for n in detail["recipe"]["nodes"]][-1] == "feature.fillet", asset
+        status, verify, _ = _call(web, f"/api/assets/{asset}/verify")
+        assert status == 200 and verify["ok"] is True, asset
+    assert json.loads(repo.read_snapshot("fillet-001"))["fillet"] == 2.0
+    assert json.loads(repo.read_snapshot("fbox-001"))["fillet"] == 3.0
 
     # PDF：类型注册表里没有 pdf 类型，按魔数 %PDF- 兜底识别（与声明类型为 binary / asset 等无关）
     pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
