@@ -24,6 +24,15 @@
     圆柱 − 同轴圆柱 → 圆管（tube）。工具必须打通整个基体（工具高 ≥ 基体高）、孔在基体内部（孔半径小于
     长方体短边的一半 / 圆柱半径）。
   其余组合、通孔以外的切削（盲孔）报错。对应 shaft_ir() / stepped_box_ir() / plate_ir() 构造的配方。
+- 求交（M8.16）：bool.intersect 同样需要恰好两个已求值的实体输入（inputs = [a, b]），对同轴基本体求交，结果取较小者：
+  圆柱 ∩ 圆柱 → 圆柱（半径、高各取小）；长方体 ∩ 长方体 → 长方体（宽、高、厚各取小）；
+  圆柱 ∩ 长方体 → 内切圆柱（半径 = min(圆柱半径, 长方体宽 / 2, 长方体高 / 2)，高 = min(圆柱高, 长方体厚)）。
+  对应 intersect_ir() 构造的配方。
+- 倒角（M8.16）：feature.chamfer 需要一个圆柱或长方体输入（inputs = [s]），params = {"size": c}，倒角边由基本体类型决定：
+  圆柱 → 倒角圆柱（chamfered_cylinder，倒角上圆边：顶面缩为半径 r − c 的圆，其下是半径 r → r − c、高 c 的圆台）；
+  长方体 → 倒角长方体（chamfered_box，倒角四条竖边：横截面为切去四个直角的正八边形）。
+  要求 c > 0 且 c 小于圆柱半径、小于圆柱高（长方体：小于短边的一半）；其他输入报错。
+  对应 chamfered_cylinder_ir() / chamfered_box_ir() 构造的配方。
 """
 
 from __future__ import annotations
@@ -265,6 +274,83 @@ def plate_ir(width: float, height: float, depth: float, hole_radius: float, asse
     return _stack_ir("带孔平板", asset_id, sketch1, depth, sketch2, depth, "bool.cut")
 
 
+def chamfered_cylinder_ir(radius: float, height: float, chamfer: float, asset_id: str = "chamfer-001") -> dict[str, Any]:
+    """构造倒角圆柱的配方 IR：圆柱配方（cylinder_ir）再加一个 feature.chamfer（size = chamfer，倒角上圆边）。"""
+    doc = cylinder_ir(radius, height, asset_id=asset_id)
+    doc["asset"]["name"] = "倒角圆柱"
+    doc["nodes"].append(
+        {
+            "id": "n3",
+            "op": "feature.chamfer",
+            "inputs": ["n2"],
+            "params": {"size": chamfer},
+            "meta": {"label": "倒角"},
+        }
+    )
+    doc["output"] = "n3"
+    return doc
+
+
+def chamfered_box_ir(
+    width: float, height: float, depth: float, chamfer: float, asset_id: str = "cbox-001"
+) -> dict[str, Any]:
+    """构造倒角长方体的配方 IR：长方体配方（box_ir）再加一个 feature.chamfer（size = chamfer，倒角四条竖边）。"""
+    doc = box_ir(width, height, depth, asset_id=asset_id)
+    doc["asset"]["name"] = "倒角长方体"
+    doc["nodes"].append(
+        {
+            "id": "n3",
+            "op": "feature.chamfer",
+            "inputs": ["n2"],
+            "params": {"size": chamfer},
+            "meta": {"label": "倒角"},
+        }
+    )
+    doc["output"] = "n3"
+    return doc
+
+
+def intersect_ir(
+    left: dict[str, Any], right: dict[str, Any], asset_id: str = "inter-001", name: str = "求交"
+) -> dict[str, Any]:
+    """把两份各有一个输出实体的配方接成一个 bool.intersect 配方。
+
+    左配方的节点原样保留；右配方的节点 id 加前缀 "b-"；求交节点 id 为 "c1"（inputs = [左输出, "b-" + 右输出]）。
+    两份配方的 parameters 合并（同名报错）。
+    """
+    nodes = [dict(node) for node in left["nodes"]]
+    right_ids = {node["id"] for node in right["nodes"]}
+    for node in right["nodes"]:
+        inputs = [f"b-{src}" if src in right_ids else src for src in node.get("inputs", [])]
+        nodes.append({**node, "id": f"b-{node['id']}", "inputs": inputs})
+    nodes.append(
+        {
+            "id": "c1",
+            "op": "bool.intersect",
+            "inputs": [left["output"], f"b-{right['output']}"],
+            "params": {},
+            "meta": {"label": "求交"},
+        }
+    )
+    doc: dict[str, Any] = {
+        "irVersion": "0.1",
+        "asset": {"id": asset_id, "name": name, "units": "mm"},
+        "nodes": nodes,
+        "output": "c1",
+    }
+    params: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for part in (left, right):
+        for param in part.get("parameters", []) or []:
+            if param["name"] in seen:
+                raise ValueError(f"intersect_ir：参数名重复：{param['name']}")
+            seen.add(param["name"])
+            params.append(dict(param))
+    if params:
+        doc["parameters"] = params
+    return doc
+
+
 def _center_x(node_id: str, params: dict[str, Any], named: dict[str, Any]) -> float:
     """草图圆心的 x 坐标（到旋转轴的距离）；center 缺省 [0, 0]，元素可写 @name 引用具名参数。"""
     raw = params.get("center")
@@ -361,12 +447,80 @@ def _cut(node_id: str, a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _chamfer(node_id: str, base: dict[str, Any], size: float) -> dict[str, Any]:
+    """倒角：圆柱倒角上圆边 → 倒角圆柱；长方体倒角四条竖边 → 倒角长方体。尺寸过大报错。"""
+    if base["shape"] == "cylinder":
+        radius, height = base["radius"], base["height"]
+        if size >= radius - 1e-9:
+            raise ValueError(f"节点 {node_id} 的 feature.chamfer 倒角尺寸 {size:g} 必须小于圆柱半径 {radius:g}")
+        if size >= height - 1e-9:
+            raise ValueError(f"节点 {node_id} 的 feature.chamfer 倒角尺寸 {size:g} 必须小于圆柱高 {height:g}")
+        return {"shape": "chamfered_cylinder", "radius": radius, "height": height, "chamfer": size}
+    if base["shape"] == "box":
+        width, height, depth = base["width"], base["height"], base["depth"]
+        if size >= min(width, height) / 2 - 1e-9:
+            raise ValueError(
+                f"节点 {node_id} 的 feature.chamfer 倒角尺寸 {size:g} 必须小于长方体短边的一半 {min(width, height) / 2:g}"
+            )
+        return {
+            "shape": "chamfered_box",
+            "width": width,
+            "height": height,
+            "depth": depth,
+            "chamfer": size,
+        }
+    raise ValueError(
+        f"节点 {node_id} 的 feature.chamfer 需要一个圆柱或长方体输入（收到 {base['shape']}；演示内核只对这两种基本体倒角）"
+    )
+
+
+def _intersect(node_id: str, a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """交运算：同轴基本体求交，结果取较小者（圆柱 ∩ 长方体 → 内切圆柱）。"""
+    if a["shape"] == "cylinder" and b["shape"] == "cylinder":
+        return {
+            "shape": "cylinder",
+            "radius": min(a["radius"], b["radius"]),
+            "height": min(a["height"], b["height"]),
+        }
+    if a["shape"] == "box" and b["shape"] == "box":
+        return {
+            "shape": "box",
+            "width": min(a["width"], b["width"]),
+            "height": min(a["height"], b["height"]),
+            "depth": min(a["depth"], b["depth"]),
+        }
+    if a["shape"] == "cylinder" and b["shape"] == "box":
+        cylinder, box = a, b
+    elif a["shape"] == "box" and b["shape"] == "cylinder":
+        cylinder, box = b, a
+    else:
+        raise ValueError(
+            f"节点 {node_id} 的 bool.intersect 暂不支持 {a['shape']} 与 {b['shape']} 的交运算"
+            "（演示内核只支持圆柱 / 长方体两种基本体的同轴求交）"
+        )
+    return {
+        "shape": "cylinder",
+        "radius": min(cylinder["radius"], box["width"] / 2, box["height"] / 2),
+        "height": min(cylinder["height"], box["depth"]),
+    }
+
+
 class CylinderKernel:
-    """纯 Python 演示内核：草图（圆 / 矩形）+ feature.extrude / feature.revolve，以及 bool.union / bool.cut。"""
+    """纯 Python 演示内核：草图（圆 / 矩形）+ feature.extrude / feature.revolve、feature.chamfer，
+    以及 bool.union / bool.cut / bool.intersect。"""
 
     name = "zcwt.kernel.cylinder"
     _OPS = frozenset(
-        {"sketch.circle", "sketch.rectangle", "feature.extrude", "feature.revolve", "bool.union", "bool.cut"}
+        {
+            "sketch.circle",
+            "sketch.rectangle",
+            "feature.extrude",
+            "feature.revolve",
+            "feature.chamfer",
+            "bool.union",
+            "bool.cut",
+            "bool.intersect",
+        }
     )
 
     def supports(self, op: str) -> bool:
@@ -435,14 +589,28 @@ class CylinderKernel:
                         f"节点 {node['id']} 的 angle 不合法：{angle!r}（演示内核只支持整周 360°）"
                     )
                 shapes[node["id"]] = _revolve(node["id"], base)
-            else:  # bool.union / bool.cut
+            elif op == "feature.chamfer":
+                src = node.get("inputs", [])
+                base = shapes.get(src[0], {}) if len(src) == 1 else {}
+                if base.get("shape") not in ("cylinder", "box"):
+                    raise ValueError(f"节点 {node['id']} 的 feature.chamfer 需要一个圆柱或长方体输入")
+                size = self._resolve(p.get("size"), params)
+                if isinstance(size, bool) or not isinstance(size, (int, float)) or size <= 0:
+                    raise ValueError(f"节点 {node['id']} 的 size 不合法：{size!r}")
+                shapes[node["id"]] = _chamfer(node["id"], base, float(size))
+            else:  # bool.union / bool.cut / bool.intersect
                 src = node.get("inputs", [])
                 if not isinstance(src, list) or len(src) != 2 or src[0] not in shapes or src[1] not in shapes:
                     raise ValueError(f"节点 {node['id']} 的 {op} 需要恰好两个已求值的输入")
                 a, b = shapes[src[0]], shapes[src[1]]
                 if a["shape"] in ("circle", "rectangle") or b["shape"] in ("circle", "rectangle"):
                     raise ValueError(f"节点 {node['id']} 的 {op} 输入必须是实体（草图要先拉伸或旋转）")
-                shapes[node["id"]] = _union(node["id"], a, b) if op == "bool.union" else _cut(node["id"], a, b)
+                if op == "bool.union":
+                    shapes[node["id"]] = _union(node["id"], a, b)
+                elif op == "bool.cut":
+                    shapes[node["id"]] = _cut(node["id"], a, b)
+                else:
+                    shapes[node["id"]] = _intersect(node["id"], a, b)
 
         output = doc.get("output")
         out_ids = [output] if isinstance(output, str) else list(output or [])
@@ -577,6 +745,37 @@ def _solid(spec: dict[str, Any]) -> dict[str, Any]:
             "hole_radius": round(r, 6),
             "volume": round(w * h * d - math.pi * r * r * d, 6),
             "surface_area": round(2 * (w * h + w * d + h * d) - 2 * math.pi * r * r + 2 * math.pi * r * d, 6),
+            "bbox": [round(w, 6), round(h, 6), round(d, 6)],
+        }
+    if spec["shape"] == "chamfered_cylinder":
+        # 倒角上圆边：圆柱 − 高 c、半径 r → r − c 的圆台；侧面积 = 直柱段 2πr(h − c) + 圆台 π(r + (r − c))·c√2
+        r, h, c = spec["radius"], spec["height"], spec["chamfer"]
+        frustum = math.pi * c / 3 * (r * r + r * (r - c) + (r - c) * (r - c))
+        return {
+            "shape": "chamfered_cylinder",
+            "radius": round(r, 6),
+            "height": round(h, 6),
+            "chamfer": round(c, 6),
+            "volume": round(math.pi * r * r * h - frustum, 6),
+            "surface_area": round(
+                2 * math.pi * r * (h - c) + math.pi * (r - c) * (r - c) + math.pi * r * r + math.pi * (2 * r - c) * c * math.sqrt(2),
+                6,
+            ),
+            "bbox": [round(2 * r, 6), round(2 * r, 6), round(h, 6)],
+        }
+    if spec["shape"] == "chamfered_box":
+        # 倒角四条竖边：横截面是切去四个直角的正八边形；周长 = 2(w + h) − 8c + 4√2 c
+        w, h, d, c = spec["width"], spec["height"], spec["depth"], spec["chamfer"]
+        area = w * h - 2 * c * c
+        perimeter = 2 * (w + h) - 8 * c + 4 * math.sqrt(2) * c
+        return {
+            "shape": "chamfered_box",
+            "width": round(w, 6),
+            "height": round(h, 6),
+            "depth": round(d, 6),
+            "chamfer": round(c, 6),
+            "volume": round(area * d, 6),
+            "surface_area": round(2 * area + perimeter * d, 6),
             "bbox": [round(w, 6), round(h, 6), round(d, 6)],
         }
     raise ValueError(f"未知的几何结果类型：{spec.get('shape')!r}")

@@ -30,7 +30,10 @@ from zcwt.drivers.cylinder import (
     CylinderDriver,
     CylinderKernel,
     box_ir,
+    chamfered_box_ir,
+    chamfered_cylinder_ir,
     cylinder_ir,
+    intersect_ir,
     plate_ir,
     shaft_ir,
     sphere_ir,
@@ -152,6 +155,9 @@ def test_page_served(web):
     assert "recipeSpec" in html and "revolveSpec" in html and "sketchCenterX" in html and "booleanSpec" in html
     assert "renderSphere" in html and "renderTorus" in html and "renderTube" in html
     assert "renderSteppedCylinder" in html and "renderSteppedBox" in html and "renderBoxWithHole" in html
+    # 倒角（feature.chamfer）与求交（bool.intersect）的求值规则与示意图
+    assert "chamferSpec" in html and "renderChamferedCylinder" in html and "renderChamferedBox" in html
+    assert "face-chamfer" in html and 'op === "bool.intersect"' in html and "chamfered_cylinder: renderChamferedCylinder" in html
     assert 'p.preview === "pdf"' in html and 'el("iframe"' in html
     # 资产列表：搜索框、kind 过滤、分页按钮
     assert 'id="asset-q"' in html and 'id="asset-kind"' in html and 'id="asset-next"' in html
@@ -1919,6 +1925,26 @@ def test_preview_modes(repo, web):
         assert [n["op"] for n in detail["recipe"]["nodes"]][-1] in ("bool.union", "bool.cut"), asset
         status, verify, _ = _call(web, f"/api/assets/{asset}/verify")
         assert status == 200 and verify["ok"] is True, asset
+
+    # 倒角（feature.chamfer）与求交（bool.intersect）配方：同样可提交、可重放，/preview 仍为 recipe / none
+    for asset, recipe in (
+        ("chamfer-001", chamfered_cylinder_ir(10, 20, 2)),
+        ("cbox-001", chamfered_box_ir(40, 24, 16, 3)),
+        ("inter-001", intersect_ir(cylinder_ir(10, 20), box_ir(30, 16, 12))),
+    ):
+        repo.commit_asset(asset, recipe, CylinderKernel(), f"feat: {asset}")
+        status, data, _ = _call(web, f"/api/assets/{asset}/preview")
+        assert status == 200 and data["kind"] == "recipe" and data["preview"] == "none", asset
+        status, detail, _ = _call(web, f"/api/assets/{asset}")
+        assert status == 200 and detail["recipe"] == recipe, asset
+        assert [n["op"] for n in detail["recipe"]["nodes"]][-1] in ("feature.chamfer", "bool.intersect"), asset
+        status, verify, _ = _call(web, f"/api/assets/{asset}/verify")
+        assert status == 200 and verify["ok"] is True, asset
+    # 重放结果：内切圆柱 r = min(10, 30 / 2, 16 / 2) = 8，h = min(20, 12) = 12
+    snapshot = json.loads(repo.read_snapshot("inter-001"))
+    assert (snapshot["shape"], snapshot["radius"], snapshot["height"]) == ("cylinder", 8.0, 12.0)
+    assert json.loads(repo.read_snapshot("chamfer-001"))["chamfer"] == 2.0
+    assert json.loads(repo.read_snapshot("cbox-001"))["chamfer"] == 3.0
 
     # PDF：类型注册表里没有 pdf 类型，按魔数 %PDF- 兜底识别（与声明类型为 binary / asset 等无关）
     pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"

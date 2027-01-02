@@ -64,7 +64,7 @@
 - 内核不支持的算子（如 `pattern.*`）由重放引擎跳过并记入 `degraded`。
 - 本机没有 FreeCAD 时 `execute` 抛 `FreeCADUnavailableError`（`DriverError` 子类）。
 
-重放内核注册表（`src/zcwt/core/kernels.py`）：内置 `cylinder`（默认演示内核：`sketch.circle` / `sketch.rectangle` + `feature.extrude`（圆柱、长方体）或 `feature.revolve`（整周绕 Z 轴：球 `sphere` / 圆环 `torus` / 圆管 `tube` / 圆柱 `cylinder`），以及两个实体输入的 `bool.union`（同轴圆柱 / 长方体叠放：阶梯轴 `stepped_cylinder`、阶梯块 `stepped_box`）与 `bool.cut`（同轴圆柱打通孔：带孔平板 `box_with_hole`、圆管 `tube`），见 `cylinder_ir` / `box_ir` / `sphere_ir` / `torus_ir` / `tube_ir` / `shaft_ir` / `stepped_box_ir` / `plate_ir`）与 `freecad`（来源标记 `freecad`）。
+重放内核注册表（`src/zcwt/core/kernels.py`）：内置 `cylinder`（默认演示内核：`sketch.circle` / `sketch.rectangle` + `feature.extrude`（圆柱、长方体）或 `feature.revolve`（整周绕 Z 轴：球 `sphere` / 圆环 `torus` / 圆管 `tube` / 圆柱 `cylinder`），以及两个实体输入的 `bool.union`（同轴圆柱 / 长方体叠放：阶梯轴 `stepped_cylinder`、阶梯块 `stepped_box`）、`bool.cut`（同轴圆柱打通孔：带孔平板 `box_with_hole`、圆管 `tube`）与 `bool.intersect`（同轴基本体求交，结果取较小者：圆柱、长方体、圆柱 ∩ 长方体 → 内切圆柱），单实体输入的 `feature.chamfer`（`size`；圆柱倒角上圆边 → `chamfered_cylinder`，长方体倒角四条竖边 → `chamfered_box`），见 `cylinder_ir` / `box_ir` / `sphere_ir` / `torus_ir` / `tube_ir` / `shaft_ir` / `stepped_box_ir` / `plate_ir` / `chamfered_cylinder_ir` / `chamfered_box_ir` / `intersect_ir`）与 `freecad`（来源标记 `freecad`）。
 `kernel_for(recipe)` 的选择顺序：显式 `kernel_id` → 环境变量 `ZCWT_KERNEL` → 节点 `meta.source` 命中的内核
 → 默认内核（能覆盖配方全部算子时）→ 唯一能覆盖全部算子的内核 → 兜底默认内核（不认识的算子交重放引擎标 `degraded`）。
 CLI 的 `replay / commit / verify / merge` 都走注册表，可用 `--kernel <id>` 指定；未知内核 id 会报错并列出可用内核。

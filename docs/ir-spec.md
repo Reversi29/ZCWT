@@ -74,16 +74,23 @@
 
 - 内置演示内核（`zcwt.kernel.cylinder`）与仓库服务网页预览目前认的草图 / 特征参数：`sketch.circle` 为 `center`、`radius`；
   `sketch.rectangle` 为 `center`、`width`、`height`（2D 草图的宽与高）；`feature.extrude` 为 `depth`、`direction`；
-  `feature.revolve` 为 `angle`（度，缺省 360，演示内核只支持整周 360）与 `axis`（缺省 `"Z"`，只支持绕 Z 轴）。参数可写 `@name` 引用 `parameters`（`center` 的每个元素也可以）。
+  `feature.revolve` 为 `angle`（度，缺省 360，演示内核只支持整周 360）与 `axis`（缺省 `"Z"`，只支持绕 Z 轴）；
+  `feature.chamfer` 为 `size`（倒角尺寸，`inputs` 为单个圆柱或长方体）。参数可写 `@name` 引用 `parameters`（`center` 的每个元素也可以）。
 - 旋转体（回转体）语义：草图位于含轴平面，`center[0]` 是到旋转轴（`x = 0` 的 Z 轴）的径向坐标，`center[1]` 是沿轴高度（演示内核只把草图绕轴整周旋转，沿轴位置不改变结果）。
   圆：圆心在轴上（`center[0] = 0`）→ 球体（`sphere`）；圆心离轴 `d > radius` → 圆环（`torus`，`major_radius = d`）；`d ≤ radius` 与轴相交，报错。
   矩形：内缘（`center[0] − width / 2`）贴轴 → 实心圆柱（`cylinder`）；内缘离轴 → 圆管（`tube`）；跨轴报错；矩形整体在轴左侧按镜像处理（旋转对称）。
-- 布尔（演示内核只做可解析的同轴布尔，`bool.union` / `bool.cut` 各需要恰好两个已求值的实体输入，`inputs: [a, b]`）：
+- 布尔（演示内核只做可解析的同轴布尔，`bool.union` / `bool.cut` / `bool.intersect` 各需要恰好两个已求值的实体输入，`inputs: [a, b]`）：
   演示内核里拉伸 / 旋转得到的实体都同轴（轴线为 `x = y = 0` 的 Z 轴、中心在原点）。
   `bool.union`：同轴圆柱 + 圆柱 → 阶梯轴（`stepped_cylinder`，`steps` 自下而上，`b` 叠在 `a` 上面）；同轴长方体 + 长方体 → 阶梯块（`stepped_box`）。
   `bool.cut`：长方体 − 同轴圆柱 → 带圆孔的长方体（`box_with_hole`，`hole_radius`）；圆柱 − 同轴圆柱 → 圆管（`tube`）。
   差运算只支持通孔（工具圆柱高 ≥ 基体高）、孔完全在基体内部（孔半径小于长方体短边的一半 / 圆柱半径）；其余组合、盲孔报错。
-  `bool.intersect` 与三个以上输入的布尔暂不支持。
+  `bool.intersect`（求交，结果取较小者）：圆柱 ∩ 圆柱 → 圆柱（半径、高各取小）；长方体 ∩ 长方体 → 长方体（宽、高、厚各取小）；
+  圆柱 ∩ 长方体 → 内切圆柱（半径 = min(圆柱半径, 长方体宽 / 2, 长方体高 / 2)，高 = min(圆柱高, 长方体厚)）。
+  求交只支持圆柱 / 长方体两种基本体（阶梯轴、圆管、带孔平板、倒角体等其他结果报错）；三个以上输入的布尔暂不支持。
+- 倒角（演示内核，`feature.chamfer`，`inputs: [s]`，`params: {"size": c}`，`c > 0`）：倒角边由基本体类型决定——
+  圆柱倒角上圆边 → 倒角圆柱（`chamfered_cylinder`，顶面缩为半径 `r − c` 的圆，其下是半径 `r → r − c`、高 `c` 的圆台）；
+  长方体倒角四条竖边 → 倒角长方体（`chamfered_box`，横截面是切去四个直角的正八边形）。
+  `c` 必须小于圆柱半径与圆柱高 / 长方体短边的一半；草图、倒角体、阶梯体等其他输入报错。圆角 `feature.fillet`、抽壳、阵列仍不支持。
 - 核心算子只保证 **B-rep 精确几何**语义；网格类资产走独立算子族，不混用。
 - 每个算子必须带能力声明（capability），重放内核不支持时不得静默降级。
 

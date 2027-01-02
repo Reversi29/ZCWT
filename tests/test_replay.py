@@ -13,7 +13,10 @@ from zcwt.drivers.cylinder import (
     CylinderDriver,
     CylinderKernel,
     box_ir,
+    chamfered_box_ir,
+    chamfered_cylinder_ir,
     cylinder_ir,
+    intersect_ir,
     plate_ir,
     shaft_ir,
     sphere_ir,
@@ -345,7 +348,7 @@ def test_replay_boolean_parameters_and_errors():
     mixed["nodes"][2]["params"] = {"center": [0, 0], "width": 6, "height": 6}
     with pytest.raises(ValueError, match="暂不支持 box 被 box 切削"):
         replay(mixed, CylinderKernel())
-    # 输入数量不对 / 输入是草图 / 不支持的布尔算子（bool.intersect 被跳过，输出没有结果）
+    # 输入数量不对 / 输入是草图 / 内核不支持的算子（feature.fillet 被跳过，输出没有结果）
     doc = shaft_ir(10, 20, 5, 10)
     doc["nodes"][4]["inputs"] = ["n2"]
     with pytest.raises(ValueError, match="需要恰好两个已求值的输入"):
@@ -355,9 +358,134 @@ def test_replay_boolean_parameters_and_errors():
     with pytest.raises(ValueError, match="输入必须是实体"):
         replay(doc, CylinderKernel())
     doc = shaft_ir(10, 20, 5, 10)
-    doc["nodes"][4]["op"] = "bool.intersect"
+    doc["nodes"][4]["op"] = "feature.fillet"
     with pytest.raises(ValueError, match="没有可用结果"):
         replay(doc, CylinderKernel())
+
+
+def test_replay_chamfer():
+    kernel = CylinderKernel()
+    assert kernel.supports("feature.chamfer") and kernel.supports("bool.intersect")
+    # 倒角圆柱：上圆边倒角 c（顶面半径 r − c，其下是高 c 的圆台）
+    solid = json.loads(replay(chamfered_cylinder_ir(10, 20, 2), kernel).snapshot)
+    assert solid["shape"] == "chamfered_cylinder"
+    assert (solid["radius"], solid["height"], solid["chamfer"]) == (10.0, 20.0, 2.0)
+    frustum = math.pi * 2 / 3 * (10**2 + 10 * 8 + 8**2)
+    assert solid["volume"] == round(math.pi * 10**2 * 20 - frustum, 6)
+    # 表面积 = 直柱段侧面积 + 顶圆（r − c）+ 底圆 + 圆台侧面积 π(r + (r − c))·c√2
+    area = 2 * math.pi * 10 * 18 + math.pi * 8**2 + math.pi * 10**2 + math.pi * 18 * 2 * math.sqrt(2)
+    assert solid["surface_area"] == round(area, 6)
+    assert solid["bbox"] == [20.0, 20.0, 20.0]
+    # 倒角尺寸接近半径或高也可以（只要严格小于）
+    wide = json.loads(replay(chamfered_cylinder_ir(12, 5, 4.5), kernel).snapshot)
+    frustum = math.pi * 4.5 / 3 * (12**2 + 12 * 7.5 + 7.5**2)
+    assert wide["volume"] == round(math.pi * 12**2 * 5 - frustum, 6)
+
+    # 倒角长方体：四条竖边倒角，横截面是切去四个直角的正八边形
+    solid = json.loads(replay(chamfered_box_ir(40, 24, 16, 3), kernel).snapshot)
+    assert solid["shape"] == "chamfered_box"
+    assert (solid["width"], solid["height"], solid["depth"], solid["chamfer"]) == (40.0, 24.0, 16.0, 3.0)
+    assert solid["volume"] == round((40 * 24 - 2 * 3 * 3) * 16, 6)
+    perimeter = 2 * (40 + 24) - 8 * 3 + 4 * math.sqrt(2) * 3
+    assert solid["surface_area"] == round(2 * (40 * 24 - 2 * 9) + perimeter * 16, 6)
+    assert solid["bbox"] == [40.0, 24.0, 16.0]
+    # 宽小于高时短边是宽；倒角只影响横截面，与厚度无关
+    other = json.loads(replay(chamfered_box_ir(16, 40, 12, 7), kernel).snapshot)
+    assert other["volume"] == round((16 * 40 - 2 * 49) * 12, 6)
+
+    # 参数化：size 写 @name
+    doc = chamfered_cylinder_ir(10, 20, 2)
+    doc["parameters"] = [{"name": "C", "value": 1.5}]
+    doc["nodes"][2]["params"]["size"] = "@C"
+    assert json.loads(replay(doc, kernel).snapshot)["chamfer"] == 1.5
+    doc["nodes"][2]["params"]["size"] = "@NOPE"
+    with pytest.raises(ValueError, match="未定义参数"):
+        replay(doc, kernel)
+
+
+def test_replay_chamfer_errors():
+    kernel = CylinderKernel()
+    # 倒角尺寸必须大于 0 且是数字
+    for bad in (0, -1, None, "2"):
+        doc = chamfered_cylinder_ir(10, 20, 2)
+        doc["nodes"][2]["params"]["size"] = bad
+        with pytest.raises(ValueError, match="size 不合法"):
+            replay(doc, kernel)
+    doc = chamfered_cylinder_ir(10, 20, 2)
+    doc["nodes"][2]["params"] = {}
+    with pytest.raises(ValueError, match="size 不合法"):
+        replay(doc, kernel)
+    # 圆柱：c 必须小于半径、小于高
+    with pytest.raises(ValueError, match="必须小于圆柱半径"):
+        replay(chamfered_cylinder_ir(10, 20, 10), kernel)
+    with pytest.raises(ValueError, match="必须小于圆柱高"):
+        replay(chamfered_cylinder_ir(20, 10, 12), kernel)
+    # 长方体：c 必须小于短边的一半
+    with pytest.raises(ValueError, match="必须小于长方体短边的一半"):
+        replay(chamfered_box_ir(40, 24, 16, 12), kernel)
+    # 只对圆柱 / 长方体基本体倒角：草图、已倒角的结果、输入数量不对都报错
+    doc = cylinder_ir(10, 20)
+    doc["nodes"].append({"id": "n3", "op": "feature.chamfer", "inputs": ["n1"], "params": {"size": 1}})
+    doc["output"] = "n3"
+    with pytest.raises(ValueError, match="需要一个圆柱或长方体输入"):
+        replay(doc, kernel)
+    doc = chamfered_box_ir(40, 24, 16, 3)
+    doc["nodes"].append({"id": "n4", "op": "feature.chamfer", "inputs": ["n3"], "params": {"size": 2}})
+    doc["output"] = "n4"
+    with pytest.raises(ValueError, match="需要一个圆柱或长方体输入"):
+        replay(doc, kernel)
+    doc = chamfered_cylinder_ir(10, 20, 2)
+    doc["nodes"][2]["inputs"] = []
+    with pytest.raises(ValueError, match="需要一个圆柱或长方体输入"):
+        replay(doc, kernel)
+
+
+def test_replay_boolean_intersect():
+    kernel = CylinderKernel()
+    # 圆柱 ∩ 圆柱 → 圆柱（半径、高各取小）：与直接重放较小尺寸的圆柱一致
+    solid = json.loads(replay(intersect_ir(cylinder_ir(10, 20), cylinder_ir(6, 30)), kernel).snapshot)
+    assert solid == json.loads(replay(cylinder_ir(6, 20), kernel).snapshot)
+    # 长方体 ∩ 长方体 → 长方体（宽、高、厚各取小）
+    solid = json.loads(replay(intersect_ir(box_ir(30, 16, 12), box_ir(20, 20, 30)), kernel).snapshot)
+    assert solid == json.loads(replay(box_ir(20, 16, 12), kernel).snapshot)
+    # 圆柱 ∩ 长方体 → 内切圆柱：半径 = min(圆柱半径, 宽 / 2, 高 / 2)，高 = min(圆柱高, 厚)；与顺序无关
+    inscribed = json.loads(replay(cylinder_ir(8, 12), kernel).snapshot)
+    assert json.loads(replay(intersect_ir(cylinder_ir(10, 20), box_ir(30, 16, 12)), kernel).snapshot) == inscribed
+    assert json.loads(replay(intersect_ir(box_ir(30, 16, 12), cylinder_ir(10, 20)), kernel).snapshot) == inscribed
+    # 圆柱比长方体宽 / 高时半径由长方体决定；圆柱较细时由圆柱决定
+    assert json.loads(replay(intersect_ir(cylinder_ir(50, 20), box_ir(30, 16, 12)), kernel).snapshot) == inscribed
+    assert json.loads(replay(intersect_ir(cylinder_ir(4, 30), box_ir(30, 16, 12)), kernel).snapshot) == json.loads(
+        replay(cylinder_ir(4, 12), kernel).snapshot
+    )
+
+    # 参数化：@name 与左配方已有的 parameters 都保留
+    left = cylinder_ir(10, 20)
+    left["parameters"] = [{"name": "R", "value": 10}]
+    left["nodes"][0]["params"]["radius"] = "@R"
+    right = box_ir(30, 16, 12)
+    right["parameters"] = [{"name": "D", "value": 12}]
+    right["nodes"][1]["params"]["depth"] = "@D"
+    doc = intersect_ir(left, right)
+    assert doc["parameters"] == [{"name": "R", "value": 10}, {"name": "D", "value": 12}]
+    assert json.loads(replay(doc, kernel).snapshot) == inscribed
+    assert json.loads(replay(intersect_ir(left, box_ir(30, 16, 12)), kernel).snapshot) == inscribed
+    clash = box_ir(2, 2, 2)
+    clash["parameters"] = [{"name": "R", "value": 1}]
+    with pytest.raises(ValueError, match="参数名重复"):
+        intersect_ir(left, clash)
+
+    # 只支持圆柱 / 长方体两种基本体：阶梯轴、圆管、倒角圆柱等报错
+    for other in (shaft_ir(5, 10, 4, 10), tube_ir(10, 6, 20), stepped_box_ir(30, 20, 10, 16, 12, 8), chamfered_cylinder_ir(10, 20, 2)):
+        with pytest.raises(ValueError, match="的交运算"):
+            replay(intersect_ir(cylinder_ir(10, 20), other), kernel)
+    # 输入数量不对 / 输入是草图
+    doc = intersect_ir(cylinder_ir(10, 20), cylinder_ir(6, 30))
+    doc["nodes"][-1]["inputs"] = ["n2"]
+    with pytest.raises(ValueError, match="需要恰好两个已求值的输入"):
+        replay(doc, kernel)
+    doc["nodes"][-1]["inputs"] = ["n1", "b-n2"]
+    with pytest.raises(ValueError, match="输入必须是实体"):
+        replay(doc, kernel)
     # 内核不支持的算子混在配方里：被跳过（记为 degraded），不影响输出节点
     doc = shaft_ir(10, 20, 5, 10)
     doc["nodes"].append({"id": "n6", "op": "feature.fillet", "inputs": ["n5"], "params": {"radius": 1}})
