@@ -5,6 +5,8 @@
 服务端（stdlib ThreadingHTTPServer，无第三方依赖）：
 
     GET  /v1/health                服务探活（不需要 token）
+    GET  /v1/auth                  鉴权模式（不需要 token）：是否需要凭证、是否启用共享令牌 / 每用户令牌
+    GET  /v1/me                    当前身份（需要凭证）：操作者、凭证类型、角色、权限
     HEAD /v1/blobs/<oid>           blob 清单是否存在
     GET  /v1/blobs/<oid>           读取 blob 清单 JSON
     PUT  /v1/blobs/<oid>           写入清单 {"size": int, "chunks": [h, ...]}
@@ -24,8 +26,14 @@
     POST   /v1/reviews/<id>/comments  添加评论 {"body"}
     POST   /v1/reviews/<id>/decisions 给出结论 {"verdict", "note"}
 
-协调端点的写操作都要带 `X-ZCWT-Actor`（当前操作者），权限按服务端的成员策略判定
-（`--members` 指向仓库的 members.json；未配置时按单用户模式放行）。
+协调端点的写操作都要带操作者：共享令牌 / 未鉴权时取 `X-ZCWT-Actor` 请求头（当前操作者），
+权限按服务端的成员策略判定（`--members` 指向仓库的 members.json；未配置时按单用户模式放行）。
+
+每用户令牌（`--users FILE` / 环境变量 ZCWT_COORD_USERS；缺省 `<coord-root>/users.json` 存在时自动启用）：
+与仓库服务（web.py）同一套 `UserStore`。令牌绑定操作者：带个人令牌的请求，操作者就是令牌主人，
+`X-ZCWT-Actor` 与令牌主人不同返回 403 `actor_mismatch`；权限仍由服务端 `--members` 判定。
+个人令牌可以访问全部端点（CAS 块 / 清单与协调端点）。共享令牌 `--token` 可与每用户令牌并存；
+两者都没配时服务端不鉴权（与之前一致）。
 
 服务端只接受自洽的内容：PUT 块时校验 sha256；PUT 清单时校验块齐全、拼接后长度与
 sha256 与 oid 一致，不通过返回 422。清单与块都是「先块后清单」写入，且写文件是
@@ -59,6 +67,7 @@ from zcwt.core.locks import LockError
 from zcwt.core.permissions import PermissionDenied
 from zcwt.core.reviews import VERDICTS, ReviewError
 from zcwt.core.sync import SyncError
+from zcwt.core.users import USERS_FILE, UserStore, load_users
 
 API_VERSION = "0.1"
 TOKEN_ENV = "ZCWT_CAS_TOKEN"
@@ -230,10 +239,24 @@ class _ServerState:
     store: CasStore
     coord: CoordStore
     token: str | None
+    users: UserStore | None
     max_chunk_bytes: int
     max_manifest_bytes: int
     max_coord_bytes: int
     verbose: bool
+
+
+@dataclass(frozen=True)
+class _Auth:
+    """请求凭证的解析结果。kind：open（未设鉴权）/ none（未带）/ invalid / shared / user。"""
+
+    kind: str
+    actor: str | None = None  # 用户令牌绑定的操作者
+    token: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.kind in ("open", "shared", "user")
 
 
 def _validate_manifest(payload: Any) -> str | None:
@@ -342,11 +365,34 @@ class _CasHandler(BaseHTTPRequestHandler):
         return data
 
     def _authorized(self) -> bool:
-        token = self.state.token
-        if not token:
-            return True
+        return self._credential().ok
+
+    def _bearer(self) -> str | None:
         scheme, _, value = self.headers.get("Authorization", "").partition(" ")
-        return scheme.lower() == "bearer" and hmac.compare_digest(value.strip(), token)
+        if scheme.lower() != "bearer":
+            return None
+        token = value.strip()
+        return token or None
+
+    def _auth_required(self) -> bool:
+        st = self.state
+        return bool(st.token or st.users is not None)
+
+    def _credential(self) -> _Auth:
+        """解析请求凭证：用户令牌 → 绑定操作者；共享令牌 → 通过；未设鉴权 → 放行。"""
+        st = self.state
+        if not self._auth_required():
+            return _Auth("open")
+        raw = self._bearer()
+        if raw is None:
+            return _Auth("none")
+        if st.users is not None:
+            name = st.users.resolve(raw)
+            if name is not None:
+                return _Auth("user", actor=name, token=raw)
+        if st.token and hmac.compare_digest(raw, st.token):
+            return _Auth("shared", token=raw)
+        return _Auth("invalid")
 
     # ---- 路由 ----
 
@@ -363,7 +409,25 @@ class _CasHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return
-        if not self._authorized():
+        if path == "/v1/auth":
+            if method not in ("GET", "HEAD"):
+                self._method_not_allowed("GET, HEAD", head_only=head_only)
+                return
+            st = self.state
+            self._json(
+                200,
+                {
+                    "service": "zcwt-cas",
+                    "version": API_VERSION,
+                    "auth_required": self._auth_required(),
+                    "token_required": st.token is not None,
+                    "user_tokens": st.users is not None,
+                },
+                head_only=head_only,
+            )
+            return
+        self._cred = self._credential()
+        if not self._cred.ok:
             self._error(
                 401,
                 "unauthorized",
@@ -371,6 +435,9 @@ class _CasHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
                 headers={"WWW-Authenticate": "Bearer"},
             )
+            return
+        if path == "/v1/me":
+            self._me(method, head_only)
             return
         if path.startswith("/v1/chunks/"):
             self._chunks(method, path[len("/v1/chunks/") :], head_only)
@@ -382,6 +449,34 @@ class _CasHandler(BaseHTTPRequestHandler):
             self._reviews(method, path, head_only)
         else:
             self._error(404, "not_found", f"未知路径：{path}", head_only=head_only)
+
+    def _me(self, method: str, head_only: bool) -> None:
+        """当前身份：用户令牌 → 令牌主人；共享令牌 / 未鉴权 → X-ZCWT-Actor（可缺省）。"""
+        if method not in ("GET", "HEAD"):
+            self._method_not_allowed("GET, HEAD", head_only=head_only)
+            return
+        cred = self._cred
+        actor: str | None
+        if cred.kind == "user":
+            actor = cred.actor
+        else:
+            claimed = (self.headers.get(ACTOR_HEADER) or "").strip()
+            if claimed and (len(claimed) > 128 or any(ord(ch) < 32 for ch in claimed)):
+                self._error(400, "invalid_actor", "操作者名称不合法", head_only=head_only)
+                return
+            actor = claimed or None
+        policy = self.state.coord.policy
+        self._json(
+            200,
+            {
+                "actor": actor,
+                "kind": cred.kind,
+                "role": policy.role_of(actor) if actor else None,
+                "single_user": not policy.exists(),
+                "permissions": policy.permissions(actor) if actor else [],
+            },
+            head_only=head_only,
+        )
 
     def _method_not_allowed(self, allow: str, *, head_only: bool = False) -> None:
         self._error(
@@ -462,7 +557,22 @@ class _CasHandler(BaseHTTPRequestHandler):
     # ---- 协调层：锁与审阅 ----
 
     def _actor(self, head_only: bool = False) -> str | None:
-        """取请求头 X-ZCWT-Actor；缺失或不合法时已回 400 并返回 None。"""
+        """操作者：用户令牌绑定的人（X-ZCWT-Actor 不得改成别人）；否则请求头 X-ZCWT-Actor。
+
+        缺失或不合法时已回错误响应并返回 None。
+        """
+        cred = getattr(self, "_cred", None)
+        if cred is not None and cred.kind == "user":
+            claimed = (self.headers.get(ACTOR_HEADER) or "").strip()
+            if claimed and claimed != cred.actor:
+                self._error(
+                    403,
+                    "actor_mismatch",
+                    f"令牌绑定用户 {cred.actor!r}，不能以 {claimed!r} 的身份操作",
+                    head_only=head_only,
+                )
+                return None
+            return cred.actor
         actor = (self.headers.get(ACTOR_HEADER) or "").strip()
         if not actor:
             self._error(
@@ -684,6 +794,7 @@ class CasHttpServer:
         port: int = DEFAULT_PORT,
         *,
         token: str | None = None,
+        users: str | Path | UserStore | None = None,
         coord_root: str | Path | None = None,
         members: str | Path | None = None,
         max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
@@ -696,10 +807,13 @@ class CasHttpServer:
         # 协调状态（锁表 / 审阅表）默认放在 CAS 根目录下的 coord/；members 可指向仓库的 members.json
         self.coord_root = Path(coord_root) if coord_root is not None else self.store.root / "coord"
         self.coord = CoordStore(self.coord_root, members=members)
+        # 每用户登录令牌：显式传入的用户文件 / UserStore，或 <coord-root>/users.json 存在时自动启用
+        store = load_users(self.coord_root / USERS_FILE, users)
         self._state = _ServerState(
             store=self.store,
             coord=self.coord,
             token=token or None,
+            users=store,
             max_chunk_bytes=max_chunk_bytes,
             max_manifest_bytes=max_manifest_bytes,
             max_coord_bytes=max_coord_bytes,
@@ -709,6 +823,21 @@ class CasHttpServer:
         self._port = port
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    @property
+    def users_store(self) -> UserStore | None:
+        """每用户令牌存储；未启用时为 None。"""
+        return self._state.users
+
+    @property
+    def user_tokens(self) -> bool:
+        """是否启用每用户登录令牌。"""
+        return self._state.users is not None
+
+    @property
+    def auth_required(self) -> bool:
+        """是否需要凭证（共享令牌或每用户令牌任意一种）。"""
+        return bool(self._state.token or self._state.users is not None)
 
     def _build(self) -> ThreadingHTTPServer:
         handler = functools.partial(_CasHandler, state=self._state)

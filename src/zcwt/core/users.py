@@ -24,7 +24,8 @@ import tempfile
 from pathlib import Path
 
 USERS_FILE = "users.json"
-USERS_ENV = "ZCWT_WEB_USERS"
+USERS_ENV = "ZCWT_WEB_USERS"  # 仓库服务（zcwt serve）的用户令牌文件
+COORD_USERS_ENV = "ZCWT_COORD_USERS"  # 协调服务（zcwt cas serve）的用户令牌文件
 TOKEN_PREFIX = "zcwt_"
 HASH_PREFIX = "sha256:"
 MAX_NAME_LEN = 128
@@ -35,6 +36,31 @@ _UNSET = object()
 
 class UserStoreError(RuntimeError):
     """用户令牌文件或用户名 / 令牌不合法。"""
+
+
+def load_users(default_path: str | Path, users: str | Path | "UserStore" | None = None) -> "UserStore | None":
+    """确定每用户令牌存储（仓库服务与协调服务共用）。
+
+    - `users` 是 UserStore：直接用；
+    - `users` 是路径：文件必须存在（否则 ValueError），按该文件加载；
+    - `users` 为 None：`default_path` 存在时自动启用，否则返回 None（不启用每用户令牌）。
+    文件存在但内容不合法时抛 UserStoreError。
+    """
+    if isinstance(users, UserStore):
+        store = users
+    elif users is None:
+        candidate = UserStore(default_path)
+        if not candidate.path.is_file():
+            return None
+        store = candidate
+    else:
+        path = Path(users)
+        if not path.is_file():
+            raise ValueError(f"用户令牌文件不存在：{path}")
+        store = UserStore(path)
+    if store.error:
+        raise UserStoreError(store.error)
+    return store
 
 
 def valid_name(name: str) -> bool:

@@ -38,9 +38,11 @@ python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--token s3cret]
 python3 -m zcwt.cli push --cas http://127.0.0.1:8787
 
 # 协调层：锁与审阅跨机共享（--coord 或 ZCWT_COORD_REMOTE；与 CAS 端点同端口、同 token）
-python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--coord-root DIR] [--members members.json]
+python3 -m zcwt.cli cas serve --root /srv/zcwt-cas --port 8787 [--coord-root DIR] [--members members.json] [--users users.json]
 ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=bob python3 -m zcwt.cli lock acquire <asset> --reason "编辑中"
 python3 -m zcwt.cli --coord http://127.0.0.1:8787 review list
+# 协调服务每用户登录：--users 指向仓库的 .zcwt/users.json（缺省 <coord-root>/users.json 存在即启用），令牌绑定操作者
+ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=bob ZCWT_CAS_TOKEN=<bob 的个人令牌> python3 -m zcwt.cli lock list
 
 # 仓库服务（可读可写 JSON API + 单页网页）：浏览器打开 http://127.0.0.1:8788
 # 每用户登录：每人一枚访问令牌（.zcwt/users.json，只存摘要、不入库），令牌绑定操作者；也可用 --token/--write-token 共享令牌

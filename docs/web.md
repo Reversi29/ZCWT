@@ -416,6 +416,12 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 - 未配置协调服务：`/api/locks`、`/api/reviews` 读本地 `.zcwt/locks.json`、`.zcwt/reviews.json`（`source: local`）；写操作同样写本地。
 - 配置协调服务：读写服务端 `/v1/locks`、`/v1/reviews`（`source: remote`），多台机器看到同一份；协调服务 token 取 `ZCWT_CAS_TOKEN`。
+- **个人令牌转发**：协调服务启用每用户令牌（`GET /v1/auth` 的 `user_tokens: true`，即 `zcwt cas serve --users`）时，
+  仓库服务对每个请求都用**调用者自己的个人令牌**访问协调服务（列表、单条查询与写操作都一样）：协调服务独立校验令牌并把操作者绑定为令牌主人，
+  不再依赖 `X-ZCWT-Actor`。协调服务不支持每用户令牌时沿用共享协调令牌 + `X-ZCWT-Actor`（旧行为）。
+  仓库服务首次探测 `/v1/auth` 后缓存结果，协调服务更换鉴权模式后重启仓库服务即可。
+  协调服务的用户表需要包含同样的令牌（把同一份 `users.json` 交给 `zcwt cas serve --users`，或复制一份）；
+  个人令牌在协调服务上没有登记 → 协调服务 401 → 写操作与单条查询 502 `coord_error`（消息带 401 与提示），列表接口 200 空列表 + `error`。
 - 协调服务不可达：列表接口**仍返回 200**，`locks` / `reviews` 为空列表并附 `error`（如「无法连接协调服务 …」），
   **不回退**到本地文件，避免把两份状态混在一起；网页会把 `error` 显示在对应面板。
 - 协调服务不可达时，写操作与单条查询（`GET /api/locks/<asset>`、`GET /api/reviews/<id>`）返回 502 `coord_error`。

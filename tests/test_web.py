@@ -22,6 +22,7 @@ import pytest
 
 from zcwt.core.cas_http import CasHttpServer
 from zcwt.core.kernels import KernelRegistryError
+from zcwt.core.coord import CoordRemote
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.users import UserStore, UserStoreError
 from zcwt.core.web import RepoWebServer
@@ -1612,3 +1613,86 @@ def test_preview_modes(repo, web):
     repo.cas._chunk_path(chunk).write_bytes(b"tampered")
     status, err, _ = _call(web, "/api/assets/paper-001/preview")
     assert status == 500 and err["error"] == "corrupt_blob"
+
+
+# ---- 每用户令牌转发给协调服务 ----
+
+
+def test_user_tokens_forwarded_to_coord(workdir, repo):
+    """协调服务启用每用户令牌时，仓库服务用调用者的个人令牌访问协调服务。"""
+    store, tokens = _login_users(repo)
+    coord = CasHttpServer(workdir / "remote-users", port=0, users=store, members=repo.root / "members.json").start()
+    srv = RepoWebServer(repo.root, port=0, users=store, coord=coord.url).start()
+    try:
+        # 仓库服务自己的令牌是个人令牌；协调服务只认个人令牌（没配共享令牌）
+        assert CoordRemote(coord.url).auth_info()["user_tokens"] is True
+        assert CoordRemote(coord.url).auth_info()["token_required"] is False
+
+        # 加锁：锁在协调服务上，持有人 = 令牌主人（协调服务独立校验了个人令牌）
+        status, data, _ = _send_json(
+            srv, "PUT", "/api/locks/paper-001", {"reason": "改稿"}, headers=_auth(tokens["alice"])
+        )
+        assert status == 200 and data["actor"] == "alice" and data["lock"]["owner"] == "alice"
+        locks = CoordRemote(coord.url, token=tokens["bob"]).locks()
+        assert [(item.asset, item.owner, item.reason) for item in locks] == [("paper-001", "alice", "改稿")]
+
+        # 读：网页看到的也是协调服务的状态
+        status, data, _ = _call(srv, "/api/locks", headers=_auth(tokens["dave"]))
+        assert status == 200 and data["source"] == "remote" and "error" not in data
+        assert [(item["asset"], item["owner"]) for item in data["locks"]] == [("paper-001", "alice")]
+
+        # 审阅：发起人 / 评论人 / 结论人都由令牌决定（bob maintainer 可解 alice 的锁）
+        status, data, _ = _send_json(
+            srv, "POST", "/api/reviews", {"asset": "paper-001", "title": "跨机审阅"}, headers=_auth(tokens["alice"])
+        )
+        assert status == 201 and data["review"]["author"] == "alice"
+        rid = data["review"]["id"]
+        status, data, _ = _send_json(
+            srv, "POST", f"/api/reviews/{rid}/comments", {"body": "看过了"}, headers=_auth(tokens["carol"])
+        )
+        assert status == 200 and data["review"]["comments"][0]["author"] == "carol"
+        status, data, _ = _send_json(
+            srv, "POST", f"/api/reviews/{rid}/decisions", {"verdict": "approved"}, headers=_auth(tokens["bob"])
+        )
+        assert status == 200 and data["review"]["status"] == "approved" and data["review"]["decided_by"] == "bob"
+        status, data, _ = _send_json(srv, "DELETE", "/api/locks/paper-001", headers=_auth(tokens["bob"]))
+        assert status == 200 and data["lock"]["owner"] == "alice" and data["actor"] == "bob"
+        assert CoordRemote(coord.url, token=tokens["alice"]).locks() == []
+    finally:
+        srv.stop()
+        coord.stop()
+
+
+def test_user_token_unknown_on_coord(workdir, repo):
+    """仓库服务认识的个人令牌在协调服务上没有登记：写操作 502 coord_error，读接口降级为空列表 + error。"""
+    store, tokens = _login_users(repo)
+    coord_store = UserStore(workdir / "coord-users.json")
+    coord_store.add("alice", "alice-other-token-0001")  # 与仓库服务的令牌不同
+    coord = CasHttpServer(workdir / "remote-unknown", port=0, users=coord_store, members=repo.root / "members.json").start()
+    srv = RepoWebServer(repo.root, port=0, users=store, coord=coord.url).start()
+    try:
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {}, headers=_auth(tokens["alice"]))
+        assert status == 502 and err["error"] == "coord_error" and "401" in err["message"]
+        assert "个人令牌" in err["message"]
+        status, data, _ = _call(srv, "/api/locks", headers=_auth(tokens["alice"]))
+        assert status == 200 and data["locks"] == [] and "401" in data["error"]
+        # 协调服务上没有任何锁被写入
+        assert CoordRemote(coord.url, token="alice-other-token-0001").locks() == []
+    finally:
+        srv.stop()
+        coord.stop()
+
+
+def test_coord_without_user_tokens_uses_shared_token(workdir, repo):
+    """协调服务只配共享令牌（不支持每用户令牌）时，仓库服务沿用共享协调令牌 + X-ZCWT-Actor。"""
+    store, tokens = _login_users(repo)
+    coord = CasHttpServer(workdir / "remote-shared", port=0, token="coord-tok").start()
+    srv = RepoWebServer(repo.root, port=0, users=store, coord=coord.url).start()
+    try:
+        assert CoordRemote(coord.url).auth_info()["user_tokens"] is False
+        # 仓库服务没有配置共享协调令牌时，协调服务拒绝（502），说明没有把个人令牌当共享令牌用
+        status, err, _ = _send_json(srv, "PUT", "/api/locks/paper-001", {}, headers=_auth(tokens["alice"]))
+        assert status == 502 and err["error"] == "coord_error"
+    finally:
+        srv.stop()
+        coord.stop()

@@ -17,11 +17,17 @@
     <coord_root>/reviews.json   审阅表（ReviewManager）
     members.json                可选：服务端权限表（`--members` 或协调目录下的 members.json）；
                                 不存在时服务端按单用户模式放行（与本地模式一致）
+    users.json                  可选：每用户登录令牌（`--users`，缺省 <coord_root>/users.json 存在即启用）；
+                                令牌绑定操作者，`X-ZCWT-Actor` 与令牌主人不同 → 403 actor_mismatch
+
+鉴权模式（GET /v1/auth）：
+    token_required（共享令牌 --token）、user_tokens（每用户令牌）两者都没配时服务端不鉴权（open）。
 
 错误映射（服务端 → 客户端）：
     400 请求不合法（缺 X-ZCWT-Actor、字段不合法…）   → LockError / ReviewError
     401 未通过 token 鉴权                             → CoordError
     403 权限不足（含审阅人不得是发起人）              → PermissionDenied
+    403 actor_mismatch（X-ZCWT-Actor 与令牌主人不符） → PermissionDenied
     404 锁 / 审阅不存在                               → LockError / ReviewError
     409 锁被他人持有、审阅已结束                      → LockError / ReviewError
 """
@@ -129,6 +135,7 @@ class CoordRemote:
         if resp.status == 401:
             raise CoordError(
                 f"协调服务 {self.url} 拒绝访问（401）：{what}；请检查 {TOKEN_ENV} 或 --token"
+                "（若使用个人令牌，请确认该用户已在协调服务登记）"
             )
         detail = f"{code}: {message}" if code or message else f"HTTP {resp.status}"
         raise CoordError(f"协调服务{what}失败（HTTP {resp.status}）：{detail}")
@@ -148,6 +155,22 @@ class CoordRemote:
 
     def _review_path(self, review_id: str, suffix: str = "") -> str:
         return f"/v1/reviews/{quote(review_id, safe='')}{suffix}"
+
+    # ---- 鉴权与身份 ----
+
+    def auth_info(self) -> dict:
+        """协调服务的鉴权模式（GET /v1/auth，免鉴权）：auth_required / token_required / user_tokens。"""
+        resp = self._request("GET", "/v1/auth")
+        if resp.status != 200:
+            self._fail(resp, "读取鉴权模式")
+        return self._decode(resp, "鉴权模式")
+
+    def me(self, actor: str | None = None) -> dict:
+        """当前凭证对应的身份（GET /v1/me）：actor / kind / role / single_user / permissions。"""
+        resp = self._request("GET", "/v1/me", actor=actor)
+        if resp.status != 200:
+            self._fail(resp, "读取当前身份")
+        return self._decode(resp, "身份")
 
     # ---- 锁 ----
 

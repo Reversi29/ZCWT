@@ -94,8 +94,11 @@ Git 里存的是 `recipe.json` / `meta.json` / `snapshot.zcwt`（几十字节的
 `CasStore.check_manifest()` 校验块齐全且拼接后长度与 sha256 与 oid 一致才落盘；块与清单都先写临时文件再原子替换，
 并发读不会看到半截内容；同块重复写入幂等（返回 `created: false`）。
 
-鉴权：`zcwt cas serve --token <值>`（或环境变量 `ZCWT_CAS_TOKEN`）开启 Bearer token，客户端读同一个环境变量；
-不带 token 时任何能连上端口的人都能读写（只适合本机 / 内网）。
+鉴权：`zcwt cas serve --token <值>`（或环境变量 `ZCWT_CAS_TOKEN`）开启共享 Bearer token，客户端读同一个环境变量；
+`zcwt cas serve --users <users.json>`（或环境变量 `ZCWT_COORD_USERS`；缺省 `<coord-root>/users.json` 存在时自动启用）
+开启**每用户令牌**：个人令牌（`zcwt user add` 生成）绑定操作者，可用于全部端点（CAS 与协调端点），
+`X-ZCWT-Actor` 与令牌主人不同返回 403 `actor_mismatch`。两种凭证可并存，都没配时任何能连上端口的人都能读写（只适合本机 / 内网）。
+`GET /v1/auth` 免鉴权返回鉴权模式（`auth_required` / `token_required` / `user_tokens`），`GET /v1/me` 返回当前身份。
 
 ### 6.2 用法
 
@@ -113,11 +116,18 @@ ZCWT_CAS_REMOTE=http://127.0.0.1:8787 ZCWT_CAS_TOKEN=s3cret zcwt pull
 客户端 `--coord http://…` 或 `ZCWT_COORD_REMOTE` 后，`lock` / `review` 命令、`commit` 前的锁检查与
 `merge --review` 的审阅门禁都读写服务端的共享状态；未指定时仍是本地 `.zcwt/*.json`。
 状态落在 `<coord_root>/locks.json`、`<coord_root>/reviews.json`（默认 `<root>/coord`），可选 `--members`
-指向仓库的 `members.json` 让服务端按成员角色把关。接口、错误码与限制见 `platform.md` 第 6 节。
+指向仓库的 `members.json` 让服务端按成员角色把关，可选 `--users` 指向仓库的 `.zcwt/users.json` 让服务端按个人令牌
+识别操作者（令牌绑定操作者，`X-ZCWT-Actor` 不同 → 403 `actor_mismatch`）。接口、错误码与限制见 `platform.md` 第 6 节。
 
 ```sh
 zcwt cas serve --root /srv/zcwt-cas --port 8787 --token s3cret --members /srv/zcwt-repo/members.json
 ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_CAS_TOKEN=s3cret zcwt lock acquire doc --reason "编辑中"
+
+# 每用户令牌：ZCWT_CAS_TOKEN 放个人令牌，ZCWT_USER 与令牌主人一致
+zcwt cas serve --root /srv/zcwt-cas --port 8787 \
+  --members /srv/zcwt-repo/members.json --users /srv/zcwt-repo/.zcwt/users.json
+ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=alice ZCWT_CAS_TOKEN=<alice 的个人令牌> \
+  zcwt lock acquire doc --reason "编辑中"
 ```
 
 ## 7. 限制（v0.1）

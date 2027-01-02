@@ -78,7 +78,7 @@ from zcwt.core.permissions import ACTIONS, PermissionDenied
 from zcwt.core.registry import RegistryError
 from zcwt.core.repo import ASSET_ID_RE, Repo, RepoError
 from zcwt.core.reviews import VERDICTS, ReviewError
-from zcwt.core.users import USERS_ENV, UserStore, UserStoreError
+from zcwt.core.users import USERS_FILE, USERS_ENV, UserStore, UserStoreError, load_users
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
@@ -959,6 +959,7 @@ class _WebState:
     actor: str
     max_upload_bytes: int
     verbose: bool
+    coord_user_tokens: bool | None = None  # 协调服务是否支持每用户令牌（探测后缓存）
     write_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -970,6 +971,7 @@ class _Cred:
     actor: str | None = None  # 用户令牌绑定的操作者
     can_read: bool = False
     can_write: bool = False
+    token: str | None = None  # 个人令牌原文（转发给支持每用户登录的协调服务）
 
 
 def _brief(repo: Repo, asset_id: str, rev: str) -> dict[str, Any]:
@@ -999,21 +1001,7 @@ def _pointer(repo: Repo, asset_id: str, rev: str) -> dict[str, Any]:
 
 def _load_users(root: Path, users: str | Path | UserStore | None) -> UserStore | None:
     """确定每用户令牌存储：显式传入的用户文件 / UserStore，或 <root>/.zcwt/users.json 存在时自动启用。"""
-    if isinstance(users, UserStore):
-        store = users
-    elif users is None:
-        candidate = UserStore.default(root)
-        if not candidate.path.is_file():
-            return None
-        store = candidate
-    else:
-        path = Path(users)
-        if not path.is_file():
-            raise ValueError(f"用户令牌文件不存在：{path}")
-        store = UserStore(path)
-    if store.error:
-        raise UserStoreError(store.error)
-    return store
+    return load_users(root / ".zcwt" / USERS_FILE, users)
 
 
 def _sniff_mime(head: bytes) -> str | None:
@@ -1158,7 +1146,7 @@ class _WebHandler(BaseHTTPRequestHandler):
         if st.users is not None:
             name = st.users.resolve(raw)
             if name is not None:
-                return _Cred("user", actor=name, can_read=True, can_write=True)
+                return _Cred("user", actor=name, can_read=True, can_write=True, token=raw)
         if st.token and hmac.compare_digest(raw, st.token):
             # 共享读令牌：未单独设写令牌（或写令牌与读令牌相同）时写操作沿用读令牌
             write_ok = not st.write_token or st.write_token == st.token
@@ -1187,14 +1175,35 @@ class _WebHandler(BaseHTTPRequestHandler):
             return None
         return actor
 
-    def _repo_for(self, actor: str) -> Repo:
-        """按操作者构造 Repo：RBAC 与锁归属都按该操作者判定。"""
+    def _repo_for(self, actor: str, cred: _Cred | None = None) -> Repo:
+        """按操作者构造 Repo：RBAC 与锁归属都按该操作者判定。
+
+        配置了协调服务时：协调服务支持每用户登录令牌（`/v1/auth` 的 `user_tokens`）且调用者用个人令牌登录，
+        就用调用者的个人令牌访问协调服务（协调服务独立校验令牌，操作者由令牌绑定）；
+        否则沿用共享的协调令牌 + `X-ZCWT-Actor`。
+        """
         repo = Repo(self.state.root, actor=actor, coord=self.state.coord)
         base = self.state.repo.coord_remote
         if base is not None and repo.coord_remote is not None:
             repo.coord_remote.token = base.token
             repo.coord_remote.timeout = base.timeout
+            if cred is not None and cred.kind == "user" and cred.token and self._coord_user_tokens(base):
+                repo.coord_remote.token = cred.token
         return repo
+
+    def _coord_user_tokens(self, base: Any) -> bool:
+        """协调服务是否启用每用户令牌。
+
+        首次探测 `/v1/auth` 后缓存结果；探测失败（协调服务不可达）时不缓存，按否处理，
+        由后续的协调调用报 coord_error。协调服务更换鉴权模式后重启仓库服务即可重新探测。
+        """
+        st = self.state
+        if st.coord_user_tokens is None:
+            try:
+                st.coord_user_tokens = base.auth_info().get("user_tokens") is True
+            except CoordError:
+                return False
+        return st.coord_user_tokens
 
     # ---- 请求体 ----
 
@@ -1846,7 +1855,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._method_not_allowed("GET, HEAD, PUT, DELETE", head_only=head_only)
 
     def _list_locks(self, head_only: bool) -> None:
-        repo = self.state.repo
+        repo = self._repo_for(self.state.actor, self._cred)
         if repo.coord_remote is not None:
             try:
                 locks = [lock.to_dict() for lock in repo.coord_remote.locks()]
@@ -1859,7 +1868,7 @@ class _WebHandler(BaseHTTPRequestHandler):
         self._json(200, {"source": "local", "locks": locks}, head_only=head_only)
 
     def _get_lock(self, asset: str, head_only: bool) -> None:
-        repo = self.state.repo
+        repo = self._repo_for(self.state.actor, self._cred)
         if repo.coord_remote is not None:
             try:
                 lock = repo.coord_remote.get_lock(asset)
@@ -1923,7 +1932,7 @@ class _WebHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return
-        repo = self.state.repo
+        repo = self._repo_for(self.state.actor, self._cred)
         if repo.coord_remote is not None:
             try:
                 reviews = repo.coord_remote.list_reviews(status)
@@ -1944,7 +1953,7 @@ class _WebHandler(BaseHTTPRequestHandler):
         )
 
     def _get_review(self, review_id: str, head_only: bool) -> None:
-        repo = self.state.repo
+        repo = self._repo_for(self.state.actor, self._cred)
         try:
             if repo.coord_remote is not None:
                 review = repo.coord_remote.get_review(review_id)
@@ -1974,7 +1983,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._error(400, "invalid_request", "reason 必须是字符串", head_only=head_only)
             return
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             lock = repo.lock_asset(asset, reason)
         except Exception as exc:  # noqa: BLE001 - 统一映射为 HTTP 错误
             self._write_error(exc, head_only)
@@ -1987,7 +1996,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             return
         self._discard_body()
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             lock = repo.unlock_asset(asset)
         except Exception as exc:  # noqa: BLE001
             self._write_error(exc, head_only)
@@ -2019,7 +2028,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._error(400, "invalid_asset", f"资产 id 不合法：{asset!r}", head_only=head_only)
             return
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             review = repo.reviews().open(actor, asset, rev_from, rev_to, title)
         except Exception as exc:  # noqa: BLE001
             self._write_error(exc, head_only)
@@ -2041,7 +2050,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             self._error(400, "invalid_request", "评论内容不能为空", head_only=head_only)
             return
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             review = repo.reviews().comment(actor, review_id, text)
         except Exception as exc:  # noqa: BLE001
             self._write_error(exc, head_only)
@@ -2072,7 +2081,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             review = repo.reviews().decide(actor, review_id, verdict, note)
         except Exception as exc:  # noqa: BLE001
             self._write_error(exc, head_only)
@@ -2093,7 +2102,7 @@ class _WebHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             info = repo.commit_content(asset, data, type_id, message)
             brief = _brief(repo, asset, "HEAD")
         except Exception as exc:  # noqa: BLE001
@@ -2129,7 +2138,7 @@ class _WebHandler(BaseHTTPRequestHandler):
             return
         message = message.strip() or f"提交资产 {asset}"
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             kernel = kernel_for(recipe)
             info = repo.commit_asset(asset, recipe, kernel, message)
             brief = _brief(repo, asset, "HEAD")
@@ -2173,7 +2182,7 @@ class _WebHandler(BaseHTTPRequestHandler):
         base = (base or "").strip() or None
         review_id = (review_id or "").strip() or None
         try:
-            repo = self._repo_for(actor)
+            repo = self._repo_for(actor, self._cred)
             outcome = merge_asset(repo, asset, theirs, message, base=base, review_id=review_id)
         except Exception as exc:  # noqa: BLE001
             self._write_error(exc, head_only)

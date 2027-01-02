@@ -129,20 +129,24 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 zcwt review list
 - 实现：`src/zcwt/core/coord.py`（`CoordRemote`、`RemoteLockManager`、`RemoteReviewManager`、`CoordStore`），
   路由挂在 `src/zcwt/core/cas_http.py`。
 - 服务端存储：`<coord_root>/locks.json`、`<coord_root>/reviews.json`（默认 `<root>/coord`，可用 `--coord-root` 改）；
-  可选 `<coord_root>/members.json` 或 `--members <仓库的 members.json>` 作为服务端权限表。
+  可选 `<coord_root>/members.json` 或 `--members <仓库的 members.json>` 作为服务端权限表；
+  可选 `<coord_root>/users.json` 或 `--users <仓库的 .zcwt/users.json>` 作为每用户令牌表（存在时自动启用，见 6.2）。
 - 客户端开启：全局选项 `--coord http://host:port` 或环境变量 `ZCWT_COORD_REMOTE`；
   库调用为 `Repo(root, actor=..., coord=url)`。开启后：
   - `Repo.lock_asset / unlock_asset / locks` 读写服务端锁表，`commit` 前的锁检查也走服务端；
   - `Repo.reviews()` 返回远端审阅管理器，`merge --review` 的审阅门禁同样读服务端；
   - 仓库本地不再生成 `.zcwt/locks.json`、`.zcwt/reviews.json`。
-- token：与 CAS 端点共用 `ZCWT_CAS_TOKEN`（服务端 `--token`）。
+- 鉴权：共享令牌与 CAS 端点共用 `ZCWT_CAS_TOKEN`（服务端 `--token`）；每用户令牌见 6.2 与 6.3。
 
 ### 6.1 HTTP 接口
 
-写操作（PUT / DELETE / POST）必须带请求头 `X-ZCWT-Actor: <actor>`（当前操作者）；读操作不需要。
+写操作（PUT / DELETE / POST）必须确定操作者：带**个人令牌**时操作者就是令牌主人（忽略 / 校验 `X-ZCWT-Actor`），
+共享令牌或未鉴权时取请求头 `X-ZCWT-Actor: <actor>`（缺失 → 400 `actor_required`）；读操作不需要操作者。
 
 | 方法与路径 | 作用 | 成功 |
 | --- | --- | --- |
+| `GET /v1/auth` | 鉴权模式（免鉴权） | 200 `{"service", "version", "auth_required", "token_required", "user_tokens"}` |
+| `GET /v1/me` | 当前身份 | 200 `{"actor", "kind", "role", "single_user", "permissions"}` |
 | `GET /v1/locks` | 列出全部锁 | 200 `{"locks": [{"asset", "owner", "reason", "created"}, ...]}` |
 | `GET /v1/locks/<asset>` | 读取某个资产的锁 | 200 锁 JSON / 404 未锁定 |
 | `PUT /v1/locks/<asset>` | 加锁，请求体 `{"reason": "..."}`（可省略） | 201 新建 / 200 同一持有人刷新 |
@@ -158,8 +162,9 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 zcwt review list
 | 状态 | `error` | 场景 |
 | --- | --- | --- |
 | 400 | `actor_required` / `invalid_actor` / `invalid_asset` / `invalid_json` / `invalid_request` / `review_invalid` | 缺 `X-ZCWT-Actor`、操作者名称不合法、资产 id 不合法（`..`、含 `/` 等一律拒）、请求体不是 JSON 对象、字段类型不对、审阅字段缺失 / 评论为空 / 结论非法 |
-| 401 | `unauthorized` | 服务端开了 token 而请求未带或带错（响应头 `WWW-Authenticate: Bearer`） |
+| 401 | `unauthorized` | 服务端开了鉴权而请求未带或带错令牌（响应头 `WWW-Authenticate: Bearer`） |
 | 403 | `forbidden` | 权限不足：无 `lock` 权限、非持有人且无 `unlock.any`、无 `review.*` 权限、审阅人即发起人 |
+| 403 | `actor_mismatch` | `X-ZCWT-Actor` 与个人令牌绑定的操作者不一致（`令牌绑定用户 'alice'，不能以 'bob' 的身份操作`） |
 | 404 | `lock_not_found` / `review_not_found` / `not_found` | 锁 / 审阅不存在或路径未知 |
 | 405 | `method_not_allowed` | 方法不支持（响应头 `Allow` 列出允许的方法） |
 | 409 | `lock_held` / `review_conflict` | 锁被他人持有；审阅已结束不能再评论 / 改判 |
@@ -172,8 +177,14 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 zcwt review list
 - 权限两处把关：客户端先用仓库 `members.json`（`Policy`）判定，服务端再按 `--members` 或协调目录下的
   `members.json` 判定。服务端没有成员表时按单用户模式放行（与本地模式一致）；此时「审阅人不得是发起人」
   只在客户端校验，多人协作建议给服务端 `--members`。
+- **每用户令牌**：服务端 `--users <users.json>`（或环境变量 `ZCWT_COORD_USERS`；缺省 `<coord_root>/users.json`
+  存在时自动启用）开启后，个人令牌（`zcwt user add` 生成，与仓库服务同一套 `UserStore`）可直接访问全部端点
+  （CAS 块 / 清单与协调端点）。令牌绑定操作者：写操作的操作者就是令牌主人，`X-ZCWT-Actor` 与之不同 → 403 `actor_mismatch`；
+  不带或一致则放行。权限仍按服务端 `--members`（`/v1/me` 返回 `kind: "user"`、`role`、`permissions`）。
+  共享令牌 `--token` 可并存（`kind: "shared"`，沿用 `X-ZCWT-Actor`）；两者都没配时不鉴权（`kind: "open"`）。
+  `GET /v1/auth` 免鉴权返回鉴权模式，仓库服务据此决定是否把调用者的个人令牌转发给协调服务（见 `web.md` 第 5 节）。
 - 审阅生命周期与本地一致：`open` → （`comment`…）→ `decide(approved | rejected)`，结束后不可再评论或改判。
-- 客户端错误映射：401 / 连接失败 → `CoordError`；403 → `PermissionDenied`；404 / 409 / 400 → `LockError` / `ReviewError`。
+- 客户端错误映射：401 / 连接失败 → `CoordError`；403（含 `actor_mismatch`）→ `PermissionDenied`；404 / 409 / 400 → `LockError` / `ReviewError`。
 
 ### 6.3 用法
 
@@ -184,12 +195,21 @@ zcwt cas serve --root /srv/zcwt-cas --port 8787 --token s3cret \
 # 客户端（任选其一）
 ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_CAS_TOKEN=s3cret zcwt lock acquire doc --reason "编辑中"
 zcwt --coord http://127.0.0.1:8787 review open --asset doc --title "初审"
+
+# 每用户令牌：把仓库的 users.json 交给协调服务（同一份文件，或复制一份）
+zcwt cas serve --root /srv/zcwt-cas --port 8787 \
+  --members /srv/zcwt-repo/members.json --users /srv/zcwt-repo/.zcwt/users.json
+# 客户端把个人令牌放进 ZCWT_CAS_TOKEN，ZCWT_USER 须与令牌主人一致（否则 403 actor_mismatch）
+ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=alice ZCWT_CAS_TOKEN=<alice 的个人令牌> \
+  zcwt lock acquire doc --reason "编辑中"
 ```
 
 ### 6.4 限制
 
 - 协调服务是单点：连不上时锁 / 审阅操作直接失败（不会退回本地文件，避免两份状态分叉）；没有离线队列与自动重试。
 - 状态是服务端目录里的两个 JSON 文件，没有备份 / 审计 / 保留期限；审阅 id 在同一协调目录内递增。
-- 没有每用户鉴权：token 是共享的，操作者身份由客户端在 `X-ZCWT-Actor` 里声明（内网 / 小团队场景）。
+- 每用户令牌是静态 Bearer 令牌：无密码登录、无会话过期、无失败限流；协调服务没有自己的用户管理命令，
+  需用仓库的 `zcwt user add/rotate/remove` 写同一份 `users.json`（或复制过去）；按 mtime 热重载。
+  共享令牌仍是共享口令，操作者由 `X-ZCWT-Actor` 声明（内网 / 只读脚本场景）。
 - 服务端权限表每次请求重新读取，改 `members.json` 后无需重启服务。
 

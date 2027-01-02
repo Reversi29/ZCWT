@@ -23,7 +23,12 @@ from zcwt.core.registry import RegistryError, default_registry
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.reviews import ReviewError
 from zcwt.core.sync import FetchResult, PullResult, PushResult, SyncError, fetch, gc, pull, push
-from zcwt.core.users import USERS_ENV as WEB_USERS_ENV, UserStore, UserStoreError
+from zcwt.core.users import (
+    COORD_USERS_ENV,
+    USERS_ENV as WEB_USERS_ENV,
+    UserStore,
+    UserStoreError,
+)
 from zcwt.core.web import (
     DEFAULT_PORT as WEB_DEFAULT_PORT,
     MAX_UPLOAD_BYTES as WEB_MAX_UPLOAD_BYTES,
@@ -184,17 +189,29 @@ def _cmd_cas_stats(args: argparse.Namespace) -> int:
 def _cmd_cas_serve(args: argparse.Namespace) -> int:
     root = Path(args.root)
     token = args.token or os.environ.get("ZCWT_CAS_TOKEN") or None
-    server = CasHttpServer(
-        root,
-        host=args.host,
-        port=args.port,
-        token=token,
-        coord_root=args.coord_root,
-        members=args.members,
-        verbose=args.verbose,
-    )
+    users = args.users or os.environ.get(COORD_USERS_ENV) or None
+    try:
+        server = CasHttpServer(
+            root,
+            host=args.host,
+            port=args.port,
+            token=token,
+            users=users,
+            coord_root=args.coord_root,
+            members=args.members,
+            verbose=args.verbose,
+        )
+    except ValueError as exc:  # 显式 --users 指向的文件不存在
+        raise UserStoreError(str(exc)) from exc
     server.start()
-    auth = "开启" if token else "关闭"
+    if server.user_tokens:
+        store = server.users_store
+        assert store is not None
+        auth = f"每用户登录（{len(store.names())} 个用户，{store.path}）"
+        if token:
+            auth += " + 共享令牌"
+    else:
+        auth = "开启" if token else "关闭"
     print(
         f"CAS 远端已启动：{server.url}（存储 {root.resolve()}，协调 {server.coord_root.resolve()}，鉴权{auth}）",
         flush=True,
@@ -606,7 +623,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--root", required=True, help="远端存储目录（不存在会自动创建）")
     serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     serve.add_argument("--port", type=int, default=8787, help="监听端口（默认 8787；0 表示随机空闲端口）")
-    serve.add_argument("--token", help="可选 Bearer token（默认取环境变量 ZCWT_CAS_TOKEN）")
+    serve.add_argument("--token", help="可选共享 Bearer token（默认取环境变量 ZCWT_CAS_TOKEN）")
+    serve.add_argument(
+        "--users",
+        help=f"每用户登录令牌文件（默认 <coord-root>/users.json，存在时自动启用；也可用 {COORD_USERS_ENV}）",
+    )
     serve.add_argument("--coord-root", help="协调状态目录（锁表 / 审阅表；默认 <root>/coord）")
     serve.add_argument("--members", help="服务端权限表（仓库的 members.json；不给则按单用户模式放行）")
     serve.add_argument("--verbose", action="store_true", help="输出访问日志")
