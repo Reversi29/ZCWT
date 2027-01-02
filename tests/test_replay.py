@@ -14,7 +14,10 @@ from zcwt.drivers.cylinder import (
     CylinderKernel,
     box_ir,
     cylinder_ir,
+    plate_ir,
+    shaft_ir,
     sphere_ir,
+    stepped_box_ir,
     torus_ir,
     tube_ir,
 )
@@ -250,4 +253,119 @@ def test_replay_revolve_parameters_and_errors():
     doc = torus_ir(20, 5)
     doc["nodes"][0]["params"]["center"] = [20]
     with pytest.raises(ValueError, match="center 不合法"):
+        replay(doc, CylinderKernel())
+
+
+def test_replay_boolean_union_stacked_solids():
+    # 阶梯轴：同轴圆柱 r1×h1 在下、r2×h2 在上（bool.union）；体积 / 表面积 / 包围盒与解析公式一致
+    solid = json.loads(replay(shaft_ir(10, 20, 5, 10), CylinderKernel()).snapshot)
+    assert solid["shape"] == "stepped_cylinder"
+    assert solid["steps"] == [{"radius": 10.0, "height": 20.0}, {"radius": 5.0, "height": 10.0}]
+    assert solid["volume"] == round(math.pi * (100 * 20 + 25 * 10), 6)
+    # 表面积 = 两段圆柱表面积之和 − 2 × 接触圆面积（下段顶面被上段盖住一圈，上段底面整体被盖住）
+    area = 2 * math.pi * 10 * (10 + 20) + 2 * math.pi * 5 * (5 + 10) - 2 * math.pi * 5 * 5
+    assert solid["surface_area"] == round(area, 6)
+    assert solid["bbox"] == [20.0, 20.0, 30.0]
+    # 上段更粗也可以（b 始终叠在 a 上面）：体积 / 表面积只取决于两段尺寸，与上下顺序无关
+    wider = json.loads(replay(shaft_ir(5, 10, 10, 20), CylinderKernel()).snapshot)
+    assert wider["volume"] == solid["volume"] and wider["surface_area"] == solid["surface_area"]
+    # 阶梯块：同轴长方体叠放
+    block = json.loads(replay(stepped_box_ir(30, 20, 10, 16, 12, 8), CylinderKernel()).snapshot)
+    assert block["shape"] == "stepped_box"
+    assert block["steps"] == [
+        {"width": 30.0, "height": 20.0, "depth": 10.0},
+        {"width": 16.0, "height": 12.0, "depth": 8.0},
+    ]
+    assert block["volume"] == round(30 * 20 * 10 + 16 * 12 * 8, 6)
+    area = 2 * (30 * 20 + 30 * 10 + 20 * 10) + 2 * (16 * 12 + 16 * 8 + 12 * 8) - 2 * 16 * 12
+    assert block["surface_area"] == round(area, 6)
+    assert block["bbox"] == [30.0, 20.0, 18.0]
+    # 两段等粗时退化为普通圆柱 / 长方体（肩面面积为 0）
+    same = json.loads(replay(stepped_box_ir(10, 8, 5, 10, 8, 5), CylinderKernel()).snapshot)
+    assert same["volume"] == 10 * 8 * 10 and same["surface_area"] == round(2 * (10 * 8 + 10 * 10 + 8 * 10), 6)
+
+
+def test_replay_boolean_cut_through_hole():
+    # 带通孔平板：长方体 − 同轴圆柱
+    solid = json.loads(replay(plate_ir(30, 30, 5, 6), CylinderKernel()).snapshot)
+    assert solid["shape"] == "box_with_hole"
+    assert (solid["width"], solid["height"], solid["depth"], solid["hole_radius"]) == (30.0, 30.0, 5.0, 6.0)
+    assert solid["volume"] == round(30 * 30 * 5 - math.pi * 6 * 6 * 5, 6)
+    # 表面积 = 长方体表面积 − 两个孔口圆 + 孔壁
+    area = 2 * (30 * 30 + 30 * 5 + 30 * 5) - 2 * math.pi * 6 * 6 + 2 * math.pi * 6 * 5
+    assert solid["surface_area"] == round(area, 6)
+    assert solid["bbox"] == [30.0, 30.0, 5.0]
+
+    # 圆柱 − 同轴圆柱 → 圆管：与「矩形 + 旋转」得到的圆管结果完全一致
+    doc = plate_ir(30, 30, 5, 6)
+    doc["nodes"][0] = {"id": "n1", "op": "sketch.circle", "inputs": [], "params": {"center": [0, 0], "radius": 10}}
+    doc["nodes"][2] = {"id": "n3", "op": "sketch.circle", "inputs": [], "params": {"center": [0, 0], "radius": 4}}
+    doc["nodes"][1]["params"]["depth"] = 20
+    doc["nodes"][3]["params"]["depth"] = 20
+    tube = json.loads(replay(doc, CylinderKernel()).snapshot)
+    assert tube == json.loads(replay(tube_ir(10, 4, 20), CylinderKernel()).snapshot)
+    # 工具圆柱比基体高也可以（只要打通整个基体）
+    doc["nodes"][3]["params"]["depth"] = 30
+    assert json.loads(replay(doc, CylinderKernel()).snapshot) == tube
+
+
+def test_replay_boolean_parameters_and_errors():
+    # 参数化：@R1 / @H2 / @HR 引用具名参数
+    doc = shaft_ir(10, 20, 5, 10)
+    doc["parameters"] = [{"name": "R1", "value": 12}, {"name": "H2", "value": 15}]
+    doc["nodes"][0]["params"]["radius"] = "@R1"
+    doc["nodes"][3]["params"]["depth"] = "@H2"
+    solid = json.loads(replay(doc, CylinderKernel()).snapshot)
+    assert solid["steps"] == [{"radius": 12.0, "height": 20.0}, {"radius": 5.0, "height": 15.0}]
+    doc = plate_ir(30, 30, 5, 6)
+    doc["parameters"] = [{"name": "HR", "value": 8}]
+    doc["nodes"][2]["params"]["radius"] = "@HR"
+    assert json.loads(replay(doc, CylinderKernel()).snapshot)["hole_radius"] == 8.0
+    doc["nodes"][2]["params"]["radius"] = "@NOPE"
+    with pytest.raises(ValueError, match="未定义参数"):
+        replay(doc, CylinderKernel())
+
+    # 只支持通孔：工具圆柱比基体薄（盲孔）报错
+    doc = plate_ir(30, 30, 5, 6)
+    doc["nodes"][3]["params"]["depth"] = 3
+    with pytest.raises(ValueError, match="只支持通孔"):
+        replay(doc, CylinderKernel())
+    # 孔必须完全在基体内部：不小于长方体短边的一半
+    with pytest.raises(ValueError, match="必须小于长方体短边的一半"):
+        replay(plate_ir(30, 30, 5, 15), CylinderKernel())
+    # 并运算不支持的类型组合（圆柱 + 长方体）
+    mixed = shaft_ir(10, 20, 5, 10)
+    mixed["nodes"][2]["op"] = "sketch.rectangle"
+    mixed["nodes"][2]["params"] = {"center": [0, 0], "width": 10, "height": 10}
+    with pytest.raises(ValueError, match="暂不支持 cylinder 与 box 的并运算"):
+        replay(mixed, CylinderKernel())
+    # 差运算不支持的类型组合（长方体 − 长方体）
+    mixed = plate_ir(30, 30, 5, 6)
+    mixed["nodes"][2]["op"] = "sketch.rectangle"
+    mixed["nodes"][2]["params"] = {"center": [0, 0], "width": 6, "height": 6}
+    with pytest.raises(ValueError, match="暂不支持 box 被 box 切削"):
+        replay(mixed, CylinderKernel())
+    # 输入数量不对 / 输入是草图 / 不支持的布尔算子（bool.intersect 被跳过，输出没有结果）
+    doc = shaft_ir(10, 20, 5, 10)
+    doc["nodes"][4]["inputs"] = ["n2"]
+    with pytest.raises(ValueError, match="需要恰好两个已求值的输入"):
+        replay(doc, CylinderKernel())
+    doc = shaft_ir(10, 20, 5, 10)
+    doc["nodes"][4]["inputs"] = ["n1", "n3"]
+    with pytest.raises(ValueError, match="输入必须是实体"):
+        replay(doc, CylinderKernel())
+    doc = shaft_ir(10, 20, 5, 10)
+    doc["nodes"][4]["op"] = "bool.intersect"
+    with pytest.raises(ValueError, match="没有可用结果"):
+        replay(doc, CylinderKernel())
+    # 内核不支持的算子混在配方里：被跳过（记为 degraded），不影响输出节点
+    doc = shaft_ir(10, 20, 5, 10)
+    doc["nodes"].append({"id": "n6", "op": "feature.fillet", "inputs": ["n5"], "params": {"radius": 1}})
+    result = replay(doc, CylinderKernel())
+    assert result.ok and result.degraded == ("n6",)
+    assert json.loads(result.snapshot)["shape"] == "stepped_cylinder"
+    # 负的拉伸深度
+    doc = shaft_ir(10, 20, 5, 10)
+    doc["nodes"][3]["params"]["depth"] = -1
+    with pytest.raises(ValueError, match="depth 不合法"):
         replay(doc, CylinderKernel())

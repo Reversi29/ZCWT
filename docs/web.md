@@ -408,17 +408,23 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
     - 文本类内容（`preview: "text"`）：调 `/api/assets/<id>/preview`，用 `<pre>` 显示前 64 KiB 文本；被截断时标注「只显示前 N 字节（共 M 字节）；完整内容请下载」，否则标注字节数与类型；空内容显示「（空内容）」；
     - 图片 / 音频 / 视频（`preview: "image" | "audio" | "video"`）：调 `/api/assets/<id>/content?inline=1` 取 `Blob`，`URL.createObjectURL` 后放进 `<img>` / `<audio controls>` / `<video controls>`（`preload="metadata"`），下方标注服务端识别出的 MIME、字节数与资产类型；浏览器无法解码时显示提示（含识别出的 MIME），仍可下载后查看；
     - PDF（`preview: "pdf"`）：同样取 `Blob` 后 `URL.createObjectURL`，放进 `<iframe>`（高 480px，交给浏览器内置阅读器；`Blob` 不带 CSP 头，不受内联响应的 sandbox 策略影响），下方标注 `application/pdf`、字节数、资产类型，并附「在新标签页打开」链接（同一 `Blob` URL）与「或下载后查看」提示；
-    - 配方资产：网页识别两类两节点配方（参数可以是字面量或 `@name` 引用 `recipe.parameters` 里的具名参数）：
-      - 「单草图 + `feature.extrude`」（输出为拉伸节点且拉伸输入是那张草图）：
+    - 配方资产：网页按节点顺序求值（`recipeSpec`，规则与演示内核 `CylinderKernel.execute` 一致；参数可以是字面量或 `@name` 引用 `recipe.parameters` 里的具名参数），输出节点的几何类型决定画什么；演示内核会拒绝的配方不画示意图，显示「该配方暂无内嵌预览」：
+      - 单草图 + `feature.extrude`：
         - **圆柱**（`sketch.circle(radius)` + `feature.extrude(depth)`）：用 IR 里的 `radius` / `depth` 绘制**等轴测 SVG 示意图**（柱身、顶面、隐藏的底面后半弧、高度与半径尺寸标注）；
         - **长方体**（`sketch.rectangle(width, height)` + `feature.extrude(depth)`）：按等轴测投影（相机在 `+x, +y, +z` 方向）绘制顶面、左面（`y = height`）、右面（`x = width`）三个可见面（不同深浅的填充），被遮挡的三条底边用虚线，并标注 `w` / `h` / `d`；
-      - 「单草图 + `feature.revolve`」（输出为旋转节点、旋转恰好输入那张草图，且 `angle` 缺省或为 360、`axis` 缺省或为 `Z`（大小写不敏感）——与演示内核一致，只认整周绕 Z 轴；草图 `center[0]` 是到旋转轴的径向坐标）：
+      - 单草图 + `feature.revolve`（`angle` 缺省或为 360、`axis` 缺省或为 `Z`（大小写不敏感）——与演示内核一致，只认整周绕 Z 轴；草图 `center[0]` 是到旋转轴的径向坐标）：
         - **球体**（圆心在轴上的 `sketch.circle`）：正投影圆 + 赤道椭圆（前半实线、后半虚线）+ 竖直旋转轴虚线 + 半径标注 `r`；
         - **圆环**（圆心离轴 `d > r` 的 `sketch.circle`）：沿 Z 轴向下看的俯视图——外轮廓圆（`R + r`）、内孔圆（`R − r`）、虚线中心圆（`R`），标注大半径 `R` 与小半径 `r`；
         - **圆管**（内缘离轴的 `sketch.rectangle`）：与圆柱相同的等轴测投影（外轮廓 `R`），顶面圆环用 `evenodd` 挖出内孔、孔内画出可见内壁，标注 `h`、`R` 与内半径 `r`；
         - **圆柱**（内缘贴轴的 `sketch.rectangle`，或矩形在轴左侧镜像后）：同圆柱等轴测图；
-        - 圆与轴相交（`d ≤ r`）、矩形跨轴、`angle ≠ 360`、`axis ≠ Z` 等内核会拒绝的配方不画示意图，显示「该配方暂无内嵌预览」；
-      - 文字固定 12px（先按模型尺寸算世界坐标再整体缩放到像素）；其他配方显示「该配方暂无内嵌预览（目前只支持单草图 + feature.extrude 的圆柱 / 长方体，或单草图 + feature.revolve 的球 / 圆环 / 圆管 / 圆柱）。」；
+        - 圆与轴相交（`d ≤ r`）、矩形跨轴、`angle ≠ 360`、`axis ≠ Z` 等内核会拒绝的配方不画示意图；
+      - 多特征（两段「草图 + 拉伸」再用 `bool.union` / `bool.cut` 合并，演示内核只做可解析的同轴布尔，规则见 `booleanSpec` 与 `_union` / `_cut` 一致）：
+        - **阶梯轴**（`bool.union` 两个同轴圆柱，第二段叠在第一段上面）：自下而上逐段画柱身 + 顶面（下一段更细时顶面是圆环，更粗时顶面被上一段挡住不画），左侧标注总高 `H`，右侧逐段标注 `r` / `h`；
+        - **阶梯块**（`bool.union` 两个同轴长方体）：自下而上逐段画左面 / 右面 / 顶面三个可见面，最底一段画被遮挡的三条虚线底边，底段标注 `w` / `h`，各段 `w` / `h` / `d` 见说明文字；
+        - **带孔平板**（`bool.cut` 长方体 − 同轴圆柱打通孔）：与长方体相同的等轴测投影，顶面用 `evenodd` 挖出椭圆孔口并画出孔内可见的后半圈孔壁，标注 `w` / `h` / `d` 与孔半径 `r`；
+        - **圆管**（`bool.cut` 圆柱 − 同轴圆柱打通孔）：同圆管等轴测图；
+        - 盲孔（工具圆柱比基体薄）、孔太大（不小于长方体短边的一半 / 圆柱半径）、混合类型（圆柱 + 长方体）、`bool.intersect` 等内核会拒绝或不支持的组合不画；
+      - 文字固定 12px（先按模型尺寸算世界坐标再整体缩放到像素）；内核不支持的算子（求值时跳过该节点）或其他配方显示「该配方暂无内嵌预览（目前只支持单草图 + feature.extrude 的圆柱 / 长方体，单草图 + feature.revolve 的球 / 圆环 / 圆管 / 圆柱，以及演示内核可解析的 bool.union 叠放与 bool.cut 通孔多特征配方）。」；
     - 其余内容资产（`preview: "none"`，如 `binary`、`asset`）显示「暂无内嵌预览（类型，N 字节）；可下载后查看。」；
   - 写操作区：「加锁 / 解锁」（原因可选）、「发起审阅」（from / to / 标题）、「合并到当前 HEAD」（theirs / 审阅 id / 合并说明）、「在左侧提交新版本」（把 id 与方式带到左侧提交面板）；
   - 输出区显示成功信息或服务端错误；合并冲突时额外显示 `conflicts` 的 JSON；
@@ -470,8 +476,8 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 - 配方资产校验与提交会真实重放（FreeCAD 配方需要 `freecadcmd`）；网页不能选择内核，按配方线索自动选。
 - 合并接口按当前 HEAD 合并 `theirs`，不创建分支，也不推送到远端；需要远端同步请继续用 CLI `push / pull`。
 - 预览只覆盖：文本类内容的前 64 KiB（`max` 最多 1 MiB）、浏览器原生能解码的图片 / 音频 / 视频、PDF（交给浏览器内置阅读器，整份进浏览器内存，无转码、无缩略图、无 Range 拖动）、
-  标准两节点配方的 SVG 示意图（按 IR 参数直接绘制的示意图，不是真实的 B-rep 渲染；只认两节点配方，不支持圆角、抽壳、布尔、阵列、多草图等）；
-  其他三维模型（`feature.revolve` 非整周 / 非 Z 轴、`sweep` / `loft`、多特征配方等）、Office 文档、数据集表格没有内嵌预览；文本预览仍会整份读取并校验快照（`read_prefix` 校验整份）。
+  演示内核可解析的配方的 SVG 示意图（按 IR 参数直接绘制的示意图，不是真实的 B-rep 渲染；只认单草图 + 拉伸 / 旋转的两节点配方，以及两段拉伸 + `bool.union` 叠放 / `bool.cut` 通孔的布尔组合；不支持圆角、倒角、抽壳、阵列、三个以上输入的布尔、`bool.intersect`、多草图等）；
+  其他三维模型（`feature.revolve` 非整周 / 非 Z 轴、`sweep` / `loft`、其他多特征配方等）、Office 文档、数据集表格没有内嵌预览；文本预览仍会整份读取并校验快照（`read_prefix` 校验整份）。
 - 内联返回的 SVG 带 `Content-Security-Policy: sandbox; default-src 'none'`，直接打开时脚本与外部资源被禁止；网页里用 `<img>` 加载，不执行其中脚本。
 
 ## 7. 测试与演示
@@ -481,10 +487,10 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 - `tests/test_web.py`：网页与路由、仓库概况、类型注册表、列表与详情（含资产列表分页与搜索：`q` 子串不区分大小写、`kind` / `type` 过滤、`limit` / `offset` / `total` / `has_more` / `query`、旧版本分页、非法参数 400、`HEAD` 与 405）、日志、diff（配方 / 内容 / 基线缺失）、
   校验（内容篡改、内核与驱动失败）、内容下载（多块往返、HEAD、损坏、清单缺失）、
   预览（`_sniff_mime` 魔数识别与误判（含 `%PDF-`）、`/content?inline=1` 的 MIME / `inline` 处置 / CSP / 非媒体仍附件 / `inline=0`、`/preview` 文本全文与按字节截断 / 替换字符 / `max` 越界 / 大文本默认 64 KiB / `rev` 与缺失资产、
-  `preview` 模式 `text / image / audio / video / pdf / none`、PDF 按魔数兜底与类型优先、长方体与旋转体（球 / 圆环 / 圆管）配方提交与预览、配方 `size`、清单缺失 404 与块篡改 500、`Allow` 与 `HEAD` 与鉴权）、
+  `preview` 模式 `text / image / audio / video / pdf / none`、PDF 按魔数兜底与类型优先、长方体、旋转体（球 / 圆环 / 圆管）与多特征配方（阶梯轴 / 阶梯块 / 带孔平板）提交与预览、配方 `size`、清单缺失 404 与块篡改 500、`Allow` 与 `HEAD` 与鉴权）、
   锁与审阅（本地、协调服务、不可达降级、写操作 502）、共享令牌与写令牌鉴权、每用户登录（`/api/auth`、`/api/me`、绑定操作者、
   `actor_mismatch`、RBAC 越权、提交作者、审阅人、与共享令牌并存、热重载、自动启用 / 显式路径 / 启动失败）、
   方法约束（405 + `Allow`）、写接口（加锁 / 解锁 / 单条查询、RBAC、审阅流程、提交内容 / 配方、合并各策略与冲突、操作者头、上传上限）、空仓库、CLI `serve`（含 `--users`）。
-- `tests/test_replay.py`：圆柱、长方体（`sketch.rectangle` + `feature.extrude`，`box_ir`）与旋转体（`sphere_ir` / `torus_ir` / `tube_ir`：球、圆环、圆管、内缘贴轴的圆柱、轴左侧镜像）的重放、参数 `@name` 解析、缺省 `angle` / `axis` 与相交 / 跨轴 / 非 360° / 非 Z 轴 / 非法 `center` 报错。
-- `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口（含资产列表搜索与分页 `?q=…&limit=2&offset=0`、PNG 图片与 PDF 的 `/preview` 与 `/content?inline=1` 内联 MIME、长方体与旋转体（球 / 圆环 / 圆管）配方的 `/preview`、文本预览与截断）与写接口
+- `tests/test_replay.py`：圆柱、长方体（`sketch.rectangle` + `feature.extrude`，`box_ir`）与旋转体（`sphere_ir` / `torus_ir` / `tube_ir`：球、圆环、圆管、内缘贴轴的圆柱、轴左侧镜像）的重放、参数 `@name` 解析、缺省 `angle` / `axis` 与相交 / 跨轴 / 非 360° / 非 Z 轴 / 非法 `center` 报错；布尔多特征（`shaft_ir` / `stepped_box_ir` / `plate_ir`：阶梯轴、阶梯块、带孔平板、圆柱打孔得到圆管）的体积 / 表面积 / 包围盒与解析公式一致、参数化，以及盲孔 / 孔太大 / 混合类型 / 输入数量不对 / 草图输入 / `bool.intersect` 等报错。
+- `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口（含资产列表搜索与分页 `?q=…&limit=2&offset=0`、PNG 图片与 PDF 的 `/preview` 与 `/content?inline=1` 内联 MIME、长方体、旋转体（球 / 圆环 / 圆管）与多特征配方（阶梯轴 / 阶梯块 / 带孔平板）的 `/preview`、文本预览与截断）与写接口
   （`/api/me` 各角色、共享只读令牌不能写、个人令牌加锁、冒充他人 403、viewer 越权 403、提交内容 / 配方、发起审阅 → 自批被拒 → 评论 → 批准、三路合并、解锁）并打印结果。

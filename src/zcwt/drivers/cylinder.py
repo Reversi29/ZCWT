@@ -16,6 +16,14 @@
   圆：圆心在轴上 → 球体（sphere）；圆心离轴 d 且 d > r → 圆环（torus）；d ≤ r → 报错（与轴相交）。
   矩形：内缘贴轴 → 实心圆柱（cylinder）；内缘离轴 → 圆管（tube）；跨轴 → 报错。
   对应 sphere_ir() / torus_ir() / tube_ir() 构造的配方。
+- 多特征（布尔，M8.13）：bool.union 与 bool.cut 各需要恰好两个已求值的实体输入（inputs = [a, b]）。
+  拉伸 / 旋转得到的实体都同轴（轴线为 Z 轴、中心在原点），演示内核只做下列可解析的布尔：
+  - bool.union（b 叠在 a 上面）：同轴圆柱 + 圆柱 → 阶梯轴（stepped_cylinder，steps 自下而上）；
+    同轴长方体 + 长方体 → 阶梯块（stepped_box）。
+  - bool.cut（a 减去 b 打通的通孔）：长方体 − 同轴圆柱 → 带圆孔的长方体（box_with_hole）；
+    圆柱 − 同轴圆柱 → 圆管（tube）。工具必须打通整个基体（工具高 ≥ 基体高）、孔在基体内部（孔半径小于
+    长方体短边的一半 / 圆柱半径）。
+  其余组合、通孔以外的切削（盲孔）报错。对应 shaft_ir() / stepped_box_ir() / plate_ir() 构造的配方。
 """
 
 from __future__ import annotations
@@ -156,6 +164,107 @@ def tube_ir(outer_radius: float, inner_radius: float, height: float, asset_id: s
     return _revolve_ir(sketch, "圆管", asset_id)
 
 
+def _stack_ir(
+    name: str, asset_id: str, sketch1: dict[str, Any], depth1: float, sketch2: dict[str, Any], depth2: float, op: str
+) -> dict[str, Any]:
+    """两段拉伸（各自由草图拉伸而成）再用布尔 op 合并的五节点配方：n1/n2 是下层，n3/n4 是上层或工具。"""
+    return {
+        "irVersion": "0.1",
+        "asset": {"id": asset_id, "name": name, "units": "mm"},
+        "nodes": [
+            sketch1,
+            {
+                "id": "n2",
+                "op": "feature.extrude",
+                "inputs": [sketch1["id"]],
+                "params": {"depth": depth1, "direction": "+Z"},
+                "meta": {"label": "拉伸 1"},
+            },
+            sketch2,
+            {
+                "id": "n4",
+                "op": "feature.extrude",
+                "inputs": [sketch2["id"]],
+                "params": {"depth": depth2, "direction": "+Z"},
+                "meta": {"label": "拉伸 2"},
+            },
+            {
+                "id": "n5",
+                "op": op,
+                "inputs": ["n2", "n4"],
+                "params": {},
+                "meta": {"label": "打孔" if op == "bool.cut" else "合并"},
+            },
+        ],
+        "output": "n5",
+    }
+
+
+def shaft_ir(radius1: float, height1: float, radius2: float, height2: float, asset_id: str = "shaft-001") -> dict[str, Any]:
+    """构造阶梯轴的配方 IR：同轴圆柱 r1×h1 在下、r2×h2 叠在上面，bool.union 合并（两段都是圆拉伸）。"""
+    sketch1 = {
+        "id": "n1",
+        "op": "sketch.circle",
+        "inputs": [],
+        "params": {"center": [0, 0], "radius": radius1},
+        "meta": {"label": "下段圆"},
+    }
+    sketch2 = {
+        "id": "n3",
+        "op": "sketch.circle",
+        "inputs": [],
+        "params": {"center": [0, 0], "radius": radius2},
+        "meta": {"label": "上段圆"},
+    }
+    return _stack_ir("阶梯轴", asset_id, sketch1, height1, sketch2, height2, "bool.union")
+
+
+def stepped_box_ir(
+    width1: float,
+    height1: float,
+    depth1: float,
+    width2: float,
+    height2: float,
+    depth2: float,
+    asset_id: str = "block-001",
+) -> dict[str, Any]:
+    """构造阶梯块的配方 IR：同轴长方体 w1×h1×d1 在下、w2×h2×d2 叠在上面，bool.union 合并（两段都是矩形拉伸）。"""
+    sketch1 = {
+        "id": "n1",
+        "op": "sketch.rectangle",
+        "inputs": [],
+        "params": {"center": [0, 0], "width": width1, "height": height1},
+        "meta": {"label": "下段矩形"},
+    }
+    sketch2 = {
+        "id": "n3",
+        "op": "sketch.rectangle",
+        "inputs": [],
+        "params": {"center": [0, 0], "width": width2, "height": height2},
+        "meta": {"label": "上段矩形"},
+    }
+    return _stack_ir("阶梯块", asset_id, sketch1, depth1, sketch2, depth2, "bool.union")
+
+
+def plate_ir(width: float, height: float, depth: float, hole_radius: float, asset_id: str = "plate-001") -> dict[str, Any]:
+    """构造带通孔平板的配方 IR：矩形拉伸成长方体，同轴圆柱打通孔（bool.cut，圆柱高 = 板厚）。"""
+    sketch1 = {
+        "id": "n1",
+        "op": "sketch.rectangle",
+        "inputs": [],
+        "params": {"center": [0, 0], "width": width, "height": height},
+        "meta": {"label": "板面矩形"},
+    }
+    sketch2 = {
+        "id": "n3",
+        "op": "sketch.circle",
+        "inputs": [],
+        "params": {"center": [0, 0], "radius": hole_radius},
+        "meta": {"label": "孔圆"},
+    }
+    return _stack_ir("带孔平板", asset_id, sketch1, depth, sketch2, depth, "bool.cut")
+
+
 def _center_x(node_id: str, params: dict[str, Any], named: dict[str, Any]) -> float:
     """草图圆心的 x 坐标（到旋转轴的距离）；center 缺省 [0, 0]，元素可写 @name 引用具名参数。"""
     raw = params.get("center")
@@ -200,11 +309,65 @@ def _revolve(node_id: str, base: dict[str, Any]) -> dict[str, Any]:
     return {"shape": "tube", "outer_radius": outer, "inner_radius": inner, "height": height}
 
 
+def _union(node_id: str, a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """并运算：b 叠在 a 上面。演示内核只支持同轴圆柱叠放（阶梯轴）或同轴长方体叠放（阶梯块）。"""
+    if a["shape"] == "cylinder" and b["shape"] == "cylinder":
+        return {
+            "shape": "stepped_cylinder",
+            "steps": [
+                {"radius": a["radius"], "height": a["height"]},
+                {"radius": b["radius"], "height": b["height"]},
+            ],
+        }
+    if a["shape"] == "box" and b["shape"] == "box":
+        return {
+            "shape": "stepped_box",
+            "steps": [
+                {"width": a["width"], "height": a["height"], "depth": a["depth"]},
+                {"width": b["width"], "height": b["height"], "depth": b["depth"]},
+            ],
+        }
+    raise ValueError(
+        f"节点 {node_id} 的 bool.union 暂不支持 {a['shape']} 与 {b['shape']} 的并运算"
+        "（演示内核只支持圆柱 + 圆柱或长方体 + 长方体同轴叠放）"
+    )
+
+
+def _cut(node_id: str, a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """差运算（通孔）：长方体 − 同轴圆柱 → 带圆孔的长方体；圆柱 − 同轴圆柱 → 圆管。
+
+    工具必须打通整个基体（工具高 ≥ 基体高），孔必须完全在基体内部。
+    """
+    if a["shape"] == "box" and b["shape"] == "cylinder":
+        width, height, depth = a["width"], a["height"], a["depth"]
+        radius, tool_height = b["radius"], b["height"]
+        if tool_height < depth - 1e-9:
+            raise ValueError(f"节点 {node_id} 的 bool.cut 只支持通孔（切削圆柱高 {tool_height:g} 小于长方体高 {depth:g}）")
+        if radius >= min(width, height) / 2 - 1e-9:
+            raise ValueError(
+                f"节点 {node_id} 的 bool.cut 孔半径 {radius:g} 必须小于长方体短边的一半 {min(width, height) / 2:g}"
+            )
+        return {"shape": "box_with_hole", "width": width, "height": height, "depth": depth, "hole_radius": radius}
+    if a["shape"] == "cylinder" and b["shape"] == "cylinder":
+        outer, height = a["radius"], a["height"]
+        radius, tool_height = b["radius"], b["height"]
+        if tool_height < height - 1e-9:
+            raise ValueError(f"节点 {node_id} 的 bool.cut 只支持通孔（切削圆柱高 {tool_height:g} 小于圆柱高 {height:g}）")
+        if radius >= outer - 1e-9:
+            raise ValueError(f"节点 {node_id} 的 bool.cut 孔半径 {radius:g} 必须小于圆柱半径 {outer:g}")
+        return {"shape": "tube", "outer_radius": outer, "inner_radius": radius, "height": height}
+    raise ValueError(
+        f"节点 {node_id} 的 bool.cut 暂不支持 {a['shape']} 被 {b['shape']} 切削（演示内核只支持长方体 / 圆柱被同轴圆柱打通孔）"
+    )
+
+
 class CylinderKernel:
-    """纯 Python 演示内核：草图（圆 / 矩形）+ feature.extrude（圆柱、长方体）或 feature.revolve（回转体）。"""
+    """纯 Python 演示内核：草图（圆 / 矩形）+ feature.extrude / feature.revolve，以及 bool.union / bool.cut。"""
 
     name = "zcwt.kernel.cylinder"
-    _OPS = frozenset({"sketch.circle", "sketch.rectangle", "feature.extrude", "feature.revolve"})
+    _OPS = frozenset(
+        {"sketch.circle", "sketch.rectangle", "feature.extrude", "feature.revolve", "bool.union", "bool.cut"}
+    )
 
     def supports(self, op: str) -> bool:
         return op in self._OPS
@@ -256,7 +419,7 @@ class CylinderKernel:
                         "height": base["height"],
                         "depth": float(depth),
                     }
-            else:  # feature.revolve
+            elif op == "feature.revolve":
                 src = node.get("inputs", [])
                 base = shapes.get(src[0], {}) if len(src) == 1 else {}
                 if base.get("shape") not in ("circle", "rectangle"):
@@ -272,6 +435,14 @@ class CylinderKernel:
                         f"节点 {node['id']} 的 angle 不合法：{angle!r}（演示内核只支持整周 360°）"
                     )
                 shapes[node["id"]] = _revolve(node["id"], base)
+            else:  # bool.union / bool.cut
+                src = node.get("inputs", [])
+                if not isinstance(src, list) or len(src) != 2 or src[0] not in shapes or src[1] not in shapes:
+                    raise ValueError(f"节点 {node['id']} 的 {op} 需要恰好两个已求值的输入")
+                a, b = shapes[src[0]], shapes[src[1]]
+                if a["shape"] in ("circle", "rectangle") or b["shape"] in ("circle", "rectangle"):
+                    raise ValueError(f"节点 {node['id']} 的 {op} 输入必须是实体（草图要先拉伸或旋转）")
+                shapes[node["id"]] = _union(node["id"], a, b) if op == "bool.union" else _cut(node["id"], a, b)
 
         output = doc.get("output")
         out_ids = [output] if isinstance(output, str) else list(output or [])
@@ -355,5 +526,57 @@ def _solid(spec: dict[str, Any]) -> dict[str, Any]:
             "volume": round(math.pi * r * r * h, 6),
             "surface_area": round(2 * math.pi * r * (r + h), 6),
             "bbox": [round(2 * r, 6), round(2 * r, 6), round(h, 6)],
+        }
+    if spec["shape"] == "stepped_cylinder":
+        # 同轴圆柱叠放：侧面积之和 + 底圆 + 顶圆 + 各级台阶的环形肩面
+        steps = spec["steps"]
+        radii = [s["radius"] for s in steps]
+        volume = math.pi * sum(s["radius"] ** 2 * s["height"] for s in steps)
+        area = 2 * math.pi * sum(s["radius"] * s["height"] for s in steps) + math.pi * radii[0] ** 2 + math.pi * radii[-1] ** 2
+        area += math.pi * sum(abs(radii[i] ** 2 - radii[i + 1] ** 2) for i in range(len(steps) - 1))
+        top = 2 * max(radii)
+        return {
+            "shape": "stepped_cylinder",
+            "steps": [{"radius": round(s["radius"], 6), "height": round(s["height"], 6)} for s in steps],
+            "volume": round(volume, 6),
+            "surface_area": round(area, 6),
+            "bbox": [round(top, 6), round(top, 6), round(sum(s["height"] for s in steps), 6)],
+        }
+    if spec["shape"] == "stepped_box":
+        # 同轴长方体叠放：侧面积之和 + 底面 + 顶面 + 各级台阶的环形（矩形环）肩面
+        steps = spec["steps"]
+        volume = sum(s["width"] * s["height"] * s["depth"] for s in steps)
+        lateral = 2 * sum((s["width"] + s["height"]) * s["depth"] for s in steps)
+        faces = steps[0]["width"] * steps[0]["height"] + steps[-1]["width"] * steps[-1]["height"]
+        faces += sum(
+            abs(steps[i]["width"] * steps[i]["height"] - steps[i + 1]["width"] * steps[i + 1]["height"])
+            for i in range(len(steps) - 1)
+        )
+        return {
+            "shape": "stepped_box",
+            "steps": [
+                {"width": round(s["width"], 6), "height": round(s["height"], 6), "depth": round(s["depth"], 6)}
+                for s in steps
+            ],
+            "volume": round(volume, 6),
+            "surface_area": round(lateral + faces, 6),
+            "bbox": [
+                round(max(s["width"] for s in steps), 6),
+                round(max(s["height"] for s in steps), 6),
+                round(sum(s["depth"] for s in steps), 6),
+            ],
+        }
+    if spec["shape"] == "box_with_hole":
+        # 长方体打通孔：体积 = 长方体 − 孔；表面积 = 长方体外表面积 − 两个孔口 + 孔壁
+        w, h, d, r = spec["width"], spec["height"], spec["depth"], spec["hole_radius"]
+        return {
+            "shape": "box_with_hole",
+            "width": round(w, 6),
+            "height": round(h, 6),
+            "depth": round(d, 6),
+            "hole_radius": round(r, 6),
+            "volume": round(w * h * d - math.pi * r * r * d, 6),
+            "surface_area": round(2 * (w * h + w * d + h * d) - 2 * math.pi * r * r + 2 * math.pi * r * d, 6),
+            "bbox": [round(w, 6), round(h, 6), round(d, 6)],
         }
     raise ValueError(f"未知的几何结果类型：{spec.get('shape')!r}")

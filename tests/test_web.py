@@ -31,7 +31,10 @@ from zcwt.drivers.cylinder import (
     CylinderKernel,
     box_ir,
     cylinder_ir,
+    plate_ir,
+    shaft_ir,
     sphere_ir,
+    stepped_box_ir,
     torus_ir,
     tube_ir,
 )
@@ -142,8 +145,9 @@ def test_page_served(web):
     # 预览：文本预览接口、内联内容与模型 SVG（圆柱 / 长方体 / 回转体）、PDF iframe
     assert 'assetPath(detail.id, "preview")' in html and "inline=1" in html and "renderCylinder" in html
     assert "renderBox" in html and "modelFromRecipe" in html and "paramValue" in html
-    assert "revolveParams" in html and "revolvePair" in html and "sketchCenterX" in html
+    assert "recipeSpec" in html and "revolveSpec" in html and "sketchCenterX" in html and "booleanSpec" in html
     assert "renderSphere" in html and "renderTorus" in html and "renderTube" in html
+    assert "renderSteppedCylinder" in html and "renderSteppedBox" in html and "renderBoxWithHole" in html
     assert 'p.preview === "pdf"' in html and 'el("iframe"' in html
     # 资产列表：搜索框、kind 过滤、分页按钮
     assert 'id="asset-q"' in html and 'id="asset-kind"' in html and 'id="asset-next"' in html
@@ -1747,6 +1751,21 @@ def test_preview_modes(repo, web):
         status, detail, _ = _call(web, f"/api/assets/{asset}")
         assert status == 200 and detail["recipe"] == recipe, asset
         assert [n["op"] for n in detail["recipe"]["nodes"]] == [recipe["nodes"][0]["op"], "feature.revolve"], asset
+        status, verify, _ = _call(web, f"/api/assets/{asset}/verify")
+        assert status == 200 and verify["ok"] is True, asset
+
+    # 多特征配方（两段拉伸 + bool.union / bool.cut）：同样可提交、可重放，/preview 仍为 recipe / none
+    for asset, recipe in (
+        ("shaft-001", shaft_ir(10, 20, 5, 10)),
+        ("block-001", stepped_box_ir(30, 20, 10, 16, 12, 8)),
+        ("plate-001", plate_ir(30, 30, 5, 6)),
+    ):
+        repo.commit_asset(asset, recipe, CylinderKernel(), f"feat: {asset}")
+        status, data, _ = _call(web, f"/api/assets/{asset}/preview")
+        assert status == 200 and data["kind"] == "recipe" and data["preview"] == "none", asset
+        status, detail, _ = _call(web, f"/api/assets/{asset}")
+        assert status == 200 and detail["recipe"] == recipe, asset
+        assert [n["op"] for n in detail["recipe"]["nodes"]][-1] in ("bool.union", "bool.cut"), asset
         status, verify, _ = _call(web, f"/api/assets/{asset}/verify")
         assert status == 200 and verify["ok"] is True, asset
 

@@ -29,7 +29,10 @@ from zcwt.drivers.cylinder import (  # noqa: E402
     CylinderKernel,
     box_ir,
     cylinder_ir,
+    plate_ir,
+    shaft_ir,
     sphere_ir,
+    stepped_box_ir,
     torus_ir,
     tube_ir,
 )
@@ -163,6 +166,9 @@ def main() -> None:
         repo.commit_asset("sphere-001", sphere_ir(10), kernel, "feat: 球体 r=10（圆 + 旋转）")
         repo.commit_asset("torus-001", torus_ir(20, 5), kernel, "feat: 圆环 R=20 r=5（偏心圆 + 旋转）")
         repo.commit_asset("tube-001", tube_ir(10, 6, 20), kernel, "feat: 圆管 R=10 r=6 h=20（矩形 + 旋转）")
+        repo.commit_asset("shaft-001", shaft_ir(10, 20, 5, 10), kernel, "feat: 阶梯轴 r1=10 h1=20 + r2=5 h2=10（并）")
+        repo.commit_asset("block-001", stepped_box_ir(30, 20, 10, 16, 12, 8), kernel, "feat: 阶梯块 30×20×10 + 16×12×8（并）")
+        repo.commit_asset("plate-001", plate_ir(30, 30, 5, 6), kernel, "feat: 带孔平板 30×30×5 孔 r=6（差）")
 
         # 在 topic 分支上改论文并新增一个资产，在 master 上改同一篇论文的另一处，稍后经 API 三路合并
         _git(repo.root, "checkout", "-b", "topic")
@@ -238,6 +244,11 @@ def main() -> None:
                 status, verify = _get(server.url + f"/api/assets/{asset}/verify", token=READ_TOKEN)
                 print(f"预览 {asset}：kind={preview['kind']}  preview={preview['preview']}  "
                       f"校验 ok={verify['ok']}  重放={verify['rebuild_hash'][:23]}…（回转体模型由网页按配方绘制）")
+            for asset in ("shaft-001", "block-001", "plate-001"):
+                status, preview = _get(server.url + f"/api/assets/{asset}/preview", token=READ_TOKEN)
+                status, verify = _get(server.url + f"/api/assets/{asset}/verify", token=READ_TOKEN)
+                print(f"预览 {asset}：kind={preview['kind']}  preview={preview['preview']}  "
+                      f"校验 ok={verify['ok']}  重放={verify['rebuild_hash'][:23]}…（多特征模型由网页按配方绘制）")
             status, headers = _head(server, "/api/assets/img-001/content?inline=1", token=READ_TOKEN)
             print(f"内联 img-001：HTTP {status}  Content-Type={headers.get('content-type')}  "
                   f"Disposition={headers.get('content-disposition')}  CSP={headers.get('content-security-policy')}")
