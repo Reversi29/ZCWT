@@ -490,7 +490,7 @@ def _cmd_coord(args: argparse.Namespace) -> int:
             print(f"{item.entry.id}  {item.entry.action:<14} {item.entry.summary()}")
         return 0
     result = queue.flush(repo.coord_remote)
-    labels = {"ok": "成功", "failed": "失败", "pending": "未处理"}
+    labels = {"ok": "成功", "skipped": "已生效", "failed": "失败", "pending": "未处理"}
     for item in result.items:
         entry = item.entry
         print(
@@ -505,7 +505,8 @@ def _cmd_coord(args: argparse.Namespace) -> int:
             print("离线队列为空，没有待重放的操作")
         return 0
     tail = f"（{result.reason}）" if result.stopped and result.reason else ""
-    print(f"重放结果：成功 {result.ok}，失败 {result.failed}，仍待处理 {result.pending}{tail}")
+    skipped = f"（已生效跳过 {result.skipped}）" if result.skipped else ""
+    print(f"重放结果：成功 {result.ok}{skipped}，失败 {result.failed}，仍待处理 {result.pending}{tail}")
     if failed_left:
         print(f"失败条目累计 {failed_left} 条（zcwt coord queue 查看，zcwt coord clear --failed 清除）")
     return 0 if result.failed == 0 and result.pending == 0 else 1

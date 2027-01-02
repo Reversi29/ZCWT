@@ -21,10 +21,14 @@
     PUT    /v1/locks/<asset>          加锁（X-ZCWT-Actor 为持有人；他人持锁 409）
     DELETE /v1/locks/<asset>          解锁（持有人本人，或具备 unlock.any 的成员）
     GET    /v1/reviews[?status=…]     列出审阅
-    POST   /v1/reviews                发起审阅 {"asset", "from", "to", "title"}
+    POST   /v1/reviews                发起审阅 {"asset", "from", "to", "title", "idem"?}
     GET    /v1/reviews/<id>           读取审阅
-    POST   /v1/reviews/<id>/comments  添加评论 {"body"}
+    POST   /v1/reviews/<id>/comments  添加评论 {"body", "idem"?}
     POST   /v1/reviews/<id>/decisions 给出结论 {"verdict", "note"}
+
+    幂等键（M8.12）：发起审阅与添加评论可带可选的 "idem"（1..128 位字母数字或 . _ -）。同一个键
+    再次到达时不再重复发起 / 评论，直接返回已有审阅（响应体额外带 "replayed": true；发起审阅的
+    重复请求返回 200，首次创建返回 201），键表由 CoordStore 持久化在协调目录的 idempotency.json。
 
 协调端点的写操作都要带操作者：共享令牌 / 未鉴权时取 `X-ZCWT-Actor` 请求头（当前操作者），
 权限按服务端的成员策略判定（`--members` 指向仓库的 members.json；未配置时按单用户模式放行）。
@@ -79,6 +83,7 @@ _DEFAULT_MAX_MANIFEST_BYTES = 16 << 20  # 清单请求体上限（1 GB 内容约
 _DRAIN_LIMIT = 64 << 20  # 超限但不超过此值的请求体会先读掉再回 413，避免客户端写一半被重置
 _DEFAULT_MAX_COORD_BYTES = 1 << 20  # 协调端点（锁 / 审阅）JSON 请求体上限
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_IDEM_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 def is_http_url(value: str) -> bool:
@@ -703,6 +708,10 @@ class _CasHandler(BaseHTTPRequestHandler):
             if not isinstance(value, str):
                 self._error(400, "review_invalid", f"发起审阅需要字符串字段 {name}", head_only=head_only)
                 return
+        idem = payload.get("idem", "")
+        if not isinstance(idem, str) or (idem and not _IDEM_KEY_RE.match(idem)):
+            self._error(400, "invalid_request", "idem 必须是 1..128 位字母、数字或 . _ -", head_only=head_only)
+            return
         if not asset or not rev_from or not rev_to:
             self._error(400, "review_invalid", "发起审阅需要 asset、from、to", head_only=head_only)
             return
@@ -710,14 +719,17 @@ class _CasHandler(BaseHTTPRequestHandler):
             self._error(400, "invalid_asset", f"资产 id 不合法：{asset!r}", head_only=head_only)
             return
         try:
-            review = self.state.coord.open_review(actor, asset, rev_from, rev_to, title)
+            review, replayed = self.state.coord.open_review(actor, asset, rev_from, rev_to, title, idem=idem)
         except PermissionDenied as exc:
             self._error(403, "forbidden", str(exc), head_only=head_only)
             return
         except ReviewError as exc:
             self._error(409, "review_conflict", str(exc), head_only=head_only)
             return
-        self._json(201, review.to_dict(), head_only=head_only)
+        body = review.to_dict()
+        if replayed:
+            body["replayed"] = True
+        self._json(200 if replayed else 201, body, head_only=head_only)
 
     def _review_action(self, method: str, review_id: str, action: str, head_only: bool) -> None:
         if method != "POST":
@@ -741,7 +753,11 @@ class _CasHandler(BaseHTTPRequestHandler):
                 if not body.strip():
                     self._error(400, "review_invalid", "评论内容不能为空", head_only=head_only)
                     return
-                review = self.state.coord.comment_review(actor, review_id, body)
+                idem = payload.get("idem", "")
+                if not isinstance(idem, str) or (idem and not _IDEM_KEY_RE.match(idem)):
+                    self._error(400, "invalid_request", "idem 必须是 1..128 位字母、数字或 . _ -", head_only=head_only)
+                    return
+                review, replayed = self.state.coord.comment_review(actor, review_id, body, idem=idem)
             else:
                 verdict = payload.get("verdict")
                 note = payload.get("note", "")
@@ -756,14 +772,17 @@ class _CasHandler(BaseHTTPRequestHandler):
                 if not isinstance(note, str):
                     self._error(400, "review_invalid", "note 必须是字符串", head_only=head_only)
                     return
-                review = self.state.coord.decide_review(actor, review_id, verdict, note)
+                review, replayed = self.state.coord.decide_review(actor, review_id, verdict, note), False
         except PermissionDenied as exc:
             self._error(403, "forbidden", str(exc), head_only=head_only)
             return
         except ReviewError as exc:
             self._error(409, "review_conflict", str(exc), head_only=head_only)
             return
-        self._json(200, review.to_dict(), head_only=head_only)
+        body = review.to_dict()
+        if replayed:
+            body["replayed"] = True
+        self._json(200, body, head_only=head_only)
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         self._handle("GET")

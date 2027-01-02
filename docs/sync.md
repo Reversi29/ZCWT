@@ -143,5 +143,6 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=alice ZCWT_CAS_TOKEN=<alice �
 - 锁与审阅默认是本地文件（`.zcwt/locks.json`、`.zcwt/reviews.json`），不随 push / pull 同步；
   指定协调服务（`--coord` / `ZCWT_COORD_REMOTE`，服务端即 `zcwt cas serve`）后跨机共享，见第 6.3 节与
   `platform.md` 第 6 节。协调服务是单点：连不上时读操作直接失败；锁 / 审阅写操作可进本地离线队列
-  （`.zcwt/coord-queue.json`），恢复后用 `zcwt coord flush` 手动重放，见 `platform.md` 第 6.4 节。
+  （`.zcwt/coord-queue.json`；相同 pending 操作不重复入队），恢复后用 `zcwt coord flush` 手动重放——重放是幂等的：
+  效果已生效的条目跳过，审阅 / 评论按条目幂等键由服务端去重，见 `platform.md` 第 6.4 节。
 - `gc` 只清理本地 CAS，不处理进行中的写入（单机本地使用）。

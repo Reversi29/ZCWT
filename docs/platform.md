@@ -129,6 +129,7 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 zcwt review list
 - 实现：`src/zcwt/core/coord.py`（`CoordRemote`、`RemoteLockManager`、`RemoteReviewManager`、`CoordStore`），
   路由挂在 `src/zcwt/core/cas_http.py`。
 - 服务端存储：`<coord_root>/locks.json`、`<coord_root>/reviews.json`（默认 `<root>/coord`，可用 `--coord-root` 改）；
+  以及幂等键表 `<coord_root>/idempotency.json`（`idem` 请求去重，见 6.4）；
   可选 `<coord_root>/members.json` 或 `--members <仓库的 members.json>` 作为服务端权限表；
   可选 `<coord_root>/users.json` 或 `--users <仓库的 .zcwt/users.json>` 作为每用户令牌表（存在时自动启用，见 6.2）。
 - 客户端开启：全局选项 `--coord http://host:port` 或环境变量 `ZCWT_COORD_REMOTE`；
@@ -152,16 +153,16 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 zcwt review list
 | `PUT /v1/locks/<asset>` | 加锁，请求体 `{"reason": "..."}`（可省略） | 201 新建 / 200 同一持有人刷新 |
 | `DELETE /v1/locks/<asset>` | 解锁 | 200 被释放的锁 |
 | `GET /v1/reviews[?status=open\|approved\|rejected]` | 列出审阅 | 200 `{"reviews": [...]}` |
-| `POST /v1/reviews` | 发起审阅 `{"asset", "from", "to", "title"}` | 201 审阅 JSON |
+| `POST /v1/reviews` | 发起审阅 `{"asset", "from", "to", "title", "idem"?}` | 201 审阅 JSON；同一 `idem` 再次到达 → 200 已有审阅（带 `"replayed": true`） |
 | `GET /v1/reviews/<id>` | 读取审阅 | 200 审阅 JSON |
-| `POST /v1/reviews/<id>/comments` | 添加评论 `{"body"}` | 200 更新后的审阅 |
+| `POST /v1/reviews/<id>/comments` | 添加评论 `{"body", "idem"?}` | 200 更新后的审阅；同一 `idem` 再次到达 → 200 已有审阅（带 `"replayed": true`，不重复追加评论） |
 | `POST /v1/reviews/<id>/decisions` | 给出结论 `{"verdict", "note"}` | 200 更新后的审阅 |
 
 错误响应统一为 `{"error": 代码, "message": 说明}`：
 
 | 状态 | `error` | 场景 |
 | --- | --- | --- |
-| 400 | `actor_required` / `invalid_actor` / `invalid_asset` / `invalid_json` / `invalid_request` / `review_invalid` | 缺 `X-ZCWT-Actor`、操作者名称不合法、资产 id 不合法（`..`、含 `/` 等一律拒）、请求体不是 JSON 对象、字段类型不对、审阅字段缺失 / 评论为空 / 结论非法 |
+| 400 | `actor_required` / `invalid_actor` / `invalid_asset` / `invalid_json` / `invalid_request` / `review_invalid` | 缺 `X-ZCWT-Actor`、操作者名称不合法、资产 id 不合法（`..`、含 `/` 等一律拒）、请求体不是 JSON 对象、字段类型不对、`idem` 不是 1..128 位字母数字或 `._-`、审阅字段缺失 / 评论为空 / 结论非法 |
 | 401 | `unauthorized` | 服务端开了鉴权而请求未带或带错令牌（响应头 `WWW-Authenticate: Bearer`） |
 | 403 | `forbidden` | 权限不足：无 `lock` 权限、非持有人且无 `unlock.any`、无 `review.*` 权限、审阅人即发起人 |
 | 403 | `actor_mismatch` | `X-ZCWT-Actor` 与个人令牌绑定的操作者不一致（`令牌绑定用户 'alice'，不能以 'bob' 的身份操作`） |
@@ -218,22 +219,37 @@ ZCWT_COORD_REMOTE=http://127.0.0.1:8787 ZCWT_USER=alice ZCWT_CAS_TOKEN=<alice �
   `review comment`（`review.comment`）、`review decide`（`review.decide`）。
   本地校验（RBAC、结论合法、评论非空）仍在入队之前；离线读不到锁表 / 审阅时跳过两道本地预检
   （解锁的持有人 / `unlock.any` 判定、结论的「审阅人不得是发起人」），由服务端在重放时校验。
-- 条目：`id`（`q-0001` 递增）、`action`、`actor`（入队时的操作者）、`params`、`created`、`status`
-  （`pending` / `failed`）、`attempts`、`last_error`、`failed_at`。同一仓库的队列不分用户，按入队顺序重放。
-- 重放（`zcwt coord flush`，需要 `--coord` / `ZCWT_COORD_REMOTE`）：按入队顺序逐条发给协调服务——
+- 条目：`id`（`q-0001` 递增）、`action`、`actor`（入队时的操作者）、`params`、`created`、`key`（随机幂等键，24 位 hex）、
+  `status`（`pending` / `failed`）、`attempts`、`last_error`、`failed_at`。同一仓库的队列不分用户，按入队顺序重放。
+  旧版本写下的条目没有 `key` 时按空串处理（重放时不带 `idem`）。
+- 入队去重：队列里已有**相同且仍 `pending`** 的条目（`action` + `actor` + `params` 完全相同，`params` 按排序后的 JSON 比较）
+  时不再追加，返回已有条目，消息为「协调服务不可达，该操作已在离线队列 q-0001 中（相同操作不重复入队）…」；
+  `failed` 条目不算重复（失败后允许重新发起，新条目用新的幂等键）。
+- 重放（`zcwt coord flush`，需要 `--coord` / `ZCWT_COORD_REMOTE`）：按入队顺序逐条发给协调服务，**可安全地重复执行**——
+  - **已生效（`skipped`）**：重放前先查服务端状态，效果已经在了就跳过并移除，不重复执行：
+    `lock.acquire` 锁已由该操作者持有、`lock.release` 锁已不存在、`review.decide` 审阅已由该操作者给出同一结论；
+  - **幂等键（`review.open` / `review.comment`）**：这两类没有可靠的状态判据，改用条目自带的 `key` 作为请求体 `idem`
+    发给服务端；`CoordStore` 把 `idem → 审阅 id` 记在 `<coord_root>/idempotency.json`，同一个键再次到达时不重复发起审阅 /
+    不重复追加评论，直接返回已有审阅（响应带 `"replayed": true`，发起审阅的重复请求返回 200 而不是 201），
+    `flush` 的明细注明「幂等重放，未重复发起 / 未重复评论」。因此「上次重放已成功但响应丢失」后再次 `flush` 不会产生重复审阅或评论；
   - 成功 → 移除条目；
-  - 业务拒绝（403 / 409 / 400，如「已被 alice 锁定」「审阅已结束」）→ 标记 `failed` 并**继续**后面的条目；
+  - 业务拒绝（403 / 409 / 400，如「已被 alice 锁定」「审阅已结束」）→ 标记 `failed` 并**继续**后面的条目
+    （效果未生效、只是服务端会拒绝的条目照常重放并标 `failed`，跳过只针对「已生效」）；
   - 协调服务仍不可达，或鉴权失败（401）、服务端 / 协议错误 → **停止**，该条与其余保持 `pending`，修好后可再 `flush`。
+- `FlushResult` 字段：`items`（每条 `FlushItem` 的 `outcome` 为 `ok` / `skipped` / `failed` / `pending`）、`ok`、`skipped`、
+  `failed`、`pending`、`stopped`、`reason`；CLI 输出「重放结果：成功 N（已生效跳过 M），失败 …，仍待处理 …」。
 - `Repo(coord=...)` 默认启用离线队列（`offline=True`）；仓库服务等共享进程传 `offline=False`，离线时写操作直接 502，
   不写入服务器上的队列文件。
 - 已知限制：`review open` 入队后拿不到服务端分配的审阅 id，所以 `review comment / decide` 只能引用**已经存在**的审阅
-  （离线时无法对「刚离线发起的审阅」评论 / 结论，`flush` 后再操作）；重放不是服务端幂等——「服务端已处理但响应丢失」
-  时重试 `review open` 可能重复发起审阅（`lock acquire / release` 幂等）；队列只防进程内并发，多进程同时 `flush` 没有文件锁；
-  `failed` 条目保留在队列里供查看，需 `zcwt coord clear --failed` 清除。
+  （离线时无法对「刚离线发起的审阅」评论 / 结论，`flush` 后再操作）；幂等键只认键、不校验请求内容是否一致，
+  键表最多保留 4096 条（超出丢弃最早的），且只在同一个协调目录内有效；重放前查状态与重放本身不是原子操作
+  （两台机器同时对同一资产 `flush` 时仍以服务端业务校验为准）；队列只防进程内并发，多进程同时 `flush` 没有文件锁；
+  `failed` 条目保留在队列里供查看，需 `zcwt coord clear --failed` 清除；`clear` 不重置 `next_id`（id 继续递增）。
 
 ```sh
 # 服务不可达时：写操作自动入队（退出码 0，输出给出队列 id）
 zcwt --coord http://127.0.0.1:8787 lock acquire doc --reason "编辑中"   # → 已加入离线队列 q-0001 …
+zcwt --coord http://127.0.0.1:8787 lock acquire doc --reason "编辑中"   # → 该操作已在离线队列 q-0001 中（相同操作不重复入队）
 zcwt coord queue                    # 查看队列（本地模式也能看）
 zcwt --coord http://127.0.0.1:8787 coord flush --dry-run   # 只列出将重放的操作
 zcwt --coord http://127.0.0.1:8787 coord flush             # 重放；全部成功退出码 0，有失败或仍待处理退出码 1

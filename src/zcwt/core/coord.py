@@ -39,6 +39,17 @@
     服务恢复后执行 `zcwt coord flush`（OfflineQueue.flush）按入队顺序重放：成功的移除，
     业务拒绝（403 / 409 / 400）标记 failed 并继续，仍不可达或鉴权 / 服务端错误则停止并保留其余 pending。
     读操作（锁列表 / 审阅列表）离线时仍直接失败。
+
+幂等与去重（M8.12）：
+    入队去重：队列里已有相同的 pending 操作（action + actor + params 完全一致）时不再追加，
+    返回已有条目并抛 OfflineQueued（消息注明「已在离线队列中」）。
+    重放幂等：
+      - lock.acquire / lock.release / review.decide 重放前先查服务端状态（get_lock / get_review），
+        效果已经在了（锁已由本人持有 / 锁已不存在 / 审阅已由本人给出同一结论）就跳过重放（outcome = skipped）；
+      - review.open / review.comment 每条队列条目带一个随机幂等键（QueueEntry.key），重放时作为
+        请求体的 "idem" 字段发给服务端；服务端（CoordStore，<coord_root>/idempotency.json）记住
+        幂等键 → 审阅 id，同一个键再次到达时不再重复发起 / 评论，直接返回已有审阅并在响应里带
+        "replayed": true（发起审阅的重复请求返回 200，首次创建返回 201）。
 """
 
 from __future__ import annotations
@@ -46,6 +57,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import threading
 import urllib.error
 import urllib.request
@@ -249,11 +261,28 @@ class CoordRemote:
         rev_from: str = "HEAD~1",
         rev_to: str = "HEAD",
         title: str = "",
+        idem: str | None = None,
     ) -> Review:
-        payload = {"asset": asset, "from": rev_from, "to": rev_to, "title": title}
+        return self._open_review(actor, asset, rev_from, rev_to, title, idem)[0]
+
+    def _open_review(
+        self,
+        actor: str,
+        asset: str,
+        rev_from: str = "HEAD~1",
+        rev_to: str = "HEAD",
+        title: str = "",
+        idem: str | None = None,
+    ) -> tuple[Review, bool]:
+        """发起审阅；返回 (审阅, 是否幂等重放)。带 idem 时同一幂等键只创建一次。"""
+        payload: dict[str, Any] = {"asset": asset, "from": rev_from, "to": rev_to, "title": title}
+        if idem:
+            payload["idem"] = idem
         resp = self._request("POST", "/v1/reviews", payload, actor=actor)
-        if resp.status == 201:
-            return Review.from_dict(self._decode(resp, "审阅"))
+        if resp.status in (200, 201):
+            data = self._decode(resp, "审阅")
+            replayed = bool(data.pop("replayed", False)) or resp.status == 200
+            return Review.from_dict(data), replayed
         if resp.status == 403:
             raise PermissionDenied(_message(resp))
         if resp.status in (400, 409):
@@ -276,10 +305,21 @@ class CoordRemote:
             raise ReviewError(f"审阅 {review_id} 不存在")
         self._fail(resp, f"读取审阅 {review_id}")
 
-    def comment_review(self, actor: str, review_id: str, body: str) -> Review:
-        resp = self._request("POST", self._review_path(review_id, "/comments"), {"body": body}, actor=actor)
+    def comment_review(self, actor: str, review_id: str, body: str, idem: str | None = None) -> Review:
+        return self._comment_review(actor, review_id, body, idem)[0]
+
+    def _comment_review(
+        self, actor: str, review_id: str, body: str, idem: str | None = None
+    ) -> tuple[Review, bool]:
+        """添加评论；返回 (审阅, 是否幂等重放)。带 idem 时同一幂等键只追加一次评论。"""
+        payload: dict[str, Any] = {"body": body}
+        if idem:
+            payload["idem"] = idem
+        resp = self._request("POST", self._review_path(review_id, "/comments"), payload, actor=actor)
         if resp.status == 200:
-            return Review.from_dict(self._decode(resp, "审阅"))
+            data = self._decode(resp, "审阅")
+            replayed = bool(data.pop("replayed", False))
+            return Review.from_dict(data), replayed
         if resp.status == 404:
             raise ReviewError(f"审阅 {review_id} 不存在")
         if resp.status == 403:
@@ -323,8 +363,8 @@ class RemoteLockManager:
     def _queued(self, action: str, actor: str, params: dict[str, Any]) -> OfflineQueued | None:
         if self.queue is None:
             return None
-        entry = self.queue.enqueue(action, actor, params)
-        return OfflineQueued(_offline_message(entry), entry)
+        entry, created = self.queue.enqueue_or_get(action, actor, params)
+        return OfflineQueued(_offline_message(entry, deduped=not created), entry)
 
     def acquire(self, asset: str, owner: str, reason: str = "") -> Lock:
         try:
@@ -372,8 +412,8 @@ class RemoteReviewManager:
     def _queued(self, action: str, actor: str, params: dict[str, Any]) -> OfflineQueued | None:
         if self.queue is None:
             return None
-        entry = self.queue.enqueue(action, actor, params)
-        return OfflineQueued(_offline_message(entry), entry)
+        entry, created = self.queue.enqueue_or_get(action, actor, params)
+        return OfflineQueued(_offline_message(entry, deduped=not created), entry)
 
     def open(
         self,
@@ -445,13 +485,18 @@ class RemoteReviewManager:
 
 @dataclass(frozen=True)
 class QueueEntry:
-    """离线队列里的一条写操作。status：pending（待重放）/ failed（服务端业务拒绝，保留供查看）。"""
+    """离线队列里的一条写操作。status：pending（待重放）/ failed（服务端业务拒绝，保留供查看）。
+
+    key 是入队时生成的随机幂等键（M8.12）：review.open / review.comment 重放时作为请求体的 "idem"
+    发给服务端，同一键只生效一次；旧队列文件里没有 key 的条目为空串（重放时按无幂等键处理）。
+    """
 
     id: str
     action: str
     actor: str
     params: dict[str, Any]
     created: str
+    key: str = ""
     status: str = "pending"
     attempts: int = 0
     last_error: str = ""
@@ -479,6 +524,7 @@ class QueueEntry:
             "actor": self.actor,
             "params": dict(self.params),
             "created": self.created,
+            "key": self.key,
             "status": self.status,
             "attempts": self.attempts,
             "last_error": self.last_error,
@@ -494,6 +540,7 @@ class QueueEntry:
             actor=str(raw.get("actor", "")),
             params=dict(params) if isinstance(params, dict) else {},
             created=str(raw.get("created", "")),
+            key=str(raw.get("key", "") or ""),
             status=str(raw.get("status", "pending")),
             attempts=int(raw.get("attempts", 0) or 0),
             last_error=str(raw.get("last_error", "")),
@@ -503,7 +550,11 @@ class QueueEntry:
 
 @dataclass(frozen=True)
 class FlushItem:
-    """flush 的单条结果。outcome：ok（成功并移除）/ failed（业务拒绝，标记失败）/ pending（未处理，仍待重放）。"""
+    """flush 的单条结果。
+
+    outcome：ok（重放成功并移除）/ skipped（重放前查得效果已生效，跳过并移除）/
+    failed（业务拒绝，标记失败）/ pending（未处理，仍待重放）。
+    """
 
     entry: QueueEntry
     outcome: str
@@ -514,6 +565,7 @@ class FlushItem:
 class FlushResult:
     items: list[FlushItem]
     ok: int = 0
+    skipped: int = 0  # 已生效、跳过重放的条数（计入成功，不计入 ok）
     failed: int = 0
     pending: int = 0
     stopped: bool = False  # 中途停止（协调服务不可达 / 鉴权或服务端错误），其余保持 pending
@@ -521,34 +573,75 @@ class FlushResult:
     dry_run: bool = False
 
 
-def _offline_message(entry: QueueEntry) -> str:
+def _offline_message(entry: QueueEntry, deduped: bool = False) -> str:
+    if deduped:
+        return (
+            f"协调服务不可达，该操作已在离线队列 {entry.id} 中（相同操作不重复入队）："
+            f"{entry.action} {entry.summary()}（恢复后执行 zcwt coord flush 重放）"
+        )
     return (
         f"协调服务不可达，已加入离线队列 {entry.id}：{entry.action} {entry.summary()}"
         "（恢复后执行 zcwt coord flush 重放）"
     )
 
 
-def _replay(remote: CoordRemote, entry: QueueEntry) -> Lock | Review:
-    """把一条队列操作发给协调服务；业务拒绝抛 LockError / ReviewError / PermissionDenied。"""
+def _precheck(remote: CoordRemote, entry: QueueEntry) -> str | None:
+    """重放前先查服务端状态：操作的效果已经在了就返回说明（跳过重放），否则返回 None。
+
+    覆盖「上次请求已被服务端执行、但响应丢失」的情况：锁与审阅结论可以直接从状态判断；
+    review.open / review.comment 没有可靠的状态判据，由服务端按幂等键（idem）去重。
+    """
     params = entry.params
     actor = entry.actor
     if entry.action == "lock.acquire":
-        return remote.acquire(str(params["asset"]), actor, str(params.get("reason", "")))
+        lock = remote.get_lock(str(params["asset"]))
+        if lock is not None and lock.owner == actor:
+            return f"锁 {lock.asset} 已由 {actor} 持有（已生效，跳过重放）"
+        return None
     if entry.action == "lock.release":
-        return remote.release(str(params["asset"]), actor)
+        lock = remote.get_lock(str(params["asset"]))
+        if lock is None:
+            return f"锁 {params['asset']} 已不存在（已生效，跳过重放）"
+        return None
+    if entry.action == "review.decide":
+        review = remote.get_review(str(params["review_id"]))
+        verdict = str(params["verdict"])
+        if review.status == verdict and review.decided_by == actor:
+            return f"审阅 {review.id} 已由 {actor} 给出 {verdict}（已生效，跳过重放）"
+        return None
+    return None
+
+
+def _replay(remote: CoordRemote, entry: QueueEntry) -> tuple[Lock | Review, str]:
+    """把一条队列操作发给协调服务，返回 (结果, 备注)；业务拒绝抛 LockError / ReviewError / PermissionDenied。
+
+    review.open / review.comment 带上条目的幂等键：服务端已经执行过同一键的请求时返回
+    (已有审阅, "（幂等重放…）")，不会重复发起审阅或重复追加评论。
+    """
+    params = entry.params
+    actor = entry.actor
+    idem = entry.key or None
+    if entry.action == "lock.acquire":
+        return remote.acquire(str(params["asset"]), actor, str(params.get("reason", ""))), ""
+    if entry.action == "lock.release":
+        return remote.release(str(params["asset"]), actor), ""
     if entry.action == "review.open":
-        return remote.open_review(
+        review, replayed = remote._open_review(
             actor,
             str(params["asset"]),
             str(params["from"]),
             str(params["to"]),
             str(params.get("title", "")),
+            idem,
         )
+        return review, "（幂等重放，未重复发起）" if replayed else ""
     if entry.action == "review.comment":
-        return remote.comment_review(actor, str(params["review_id"]), str(params["body"]))
+        review, replayed = remote._comment_review(actor, str(params["review_id"]), str(params["body"]), idem)
+        return review, "（幂等重放，未重复评论）" if replayed else ""
     if entry.action == "review.decide":
-        return remote.decide_review(
-            actor, str(params["review_id"]), str(params["verdict"]), str(params.get("note", ""))
+        return (
+            remote.decide_review(actor, str(params["review_id"]), str(params["verdict"]), str(params.get("note", ""))),
+            "",
         )
     raise CoordError(f"离线队列里有未知操作：{entry.action!r}")
 
@@ -567,6 +660,7 @@ def _failed_entry(entry: QueueEntry, detail: str) -> QueueEntry:
         actor=entry.actor,
         params=entry.params,
         created=entry.created,
+        key=entry.key,
         status="failed",
         attempts=entry.attempts + 1,
         last_error=detail,
@@ -610,12 +704,29 @@ class OfflineQueue:
     def pending(self) -> list[QueueEntry]:
         return [entry for entry in self.entries() if entry.status == "pending"]
 
-    def enqueue(self, action: str, actor: str, params: dict[str, Any]) -> QueueEntry:
-        """追加一条 pending 操作，返回入队后的条目（id 形如 q-0001）。"""
+    @staticmethod
+    def _same_op(action: str, actor: str, params: dict[str, Any]) -> str:
+        """去重用的操作指纹：action + actor + params（键排序后的 JSON）。"""
+        return f"{action}\x00{actor}\x00{json.dumps(params, sort_keys=True, ensure_ascii=False)}"
+
+    def enqueue_or_get(self, action: str, actor: str, params: dict[str, Any]) -> tuple[QueueEntry, bool]:
+        """入队（去重）：返回 (条目, 是否新入队)。
+
+        队列里已有相同的 pending 操作（action + actor + params 完全一致）时不再追加，
+        直接返回已有条目（created=False）；否则追加一条 pending 操作（id 形如 q-0001，带随机幂等键）。
+        failed 条目不算重复（失败后允许重新发起）。
+        """
         if action not in QUEUE_ACTIONS:
             raise CoordError(f"未知的离线队列操作：{action!r}")
+        fingerprint = self._same_op(action, actor, params)
         with self._mutex:
             data = self._load()
+            for raw in data["entries"]:
+                if not isinstance(raw, dict) or raw.get("status") != "pending":
+                    continue
+                existing = QueueEntry.from_dict(raw)
+                if self._same_op(existing.action, existing.actor, existing.params) == fingerprint:
+                    return existing, False
             number = int(data.get("next_id", 1) or 1)
             entry = QueueEntry(
                 id=f"q-{number:04d}",
@@ -623,11 +734,16 @@ class OfflineQueue:
                 actor=actor,
                 params=dict(params),
                 created=_now(),
+                key=secrets.token_hex(12),
             )
             data["next_id"] = number + 1
             data["entries"].append(entry.to_dict())
             self._save(data)
-            return entry
+            return entry, True
+
+    def enqueue(self, action: str, actor: str, params: dict[str, Any]) -> QueueEntry:
+        """追加一条 pending 操作（相同操作已在队列中时不重复追加），返回条目。"""
+        return self.enqueue_or_get(action, actor, params)[0]
 
     def clear(self, failed_only: bool = False) -> int:
         """清空队列（failed_only 只清 failed 条目），返回清除的条数。"""
@@ -649,9 +765,11 @@ class OfflineQueue:
             return removed
 
     def flush(self, remote: CoordRemote, *, dry_run: bool = False) -> FlushResult:
-        """按入队顺序重放 pending 条目。
+        """按入队顺序重放 pending 条目（幂等：可安全地重复 flush）。
 
         - 成功：移除条目；
+        - 已生效（skipped）：重放前先查服务端状态（或服务端按幂等键识别出重复请求），
+          效果已经在服务端就跳过并移除，不重复加锁 / 解锁 / 发起审阅 / 评论 / 结论；
         - 业务拒绝（PermissionDenied / LockError / ReviewError / 缺参数）：标记 failed，继续后面的条目；
         - 协调服务不可达或鉴权 / 服务端 / 协议错误（CoordUnreachable / CoordError）：停止，
           该条与其余 pending 保持原样，修好后可再次 flush；
@@ -671,7 +789,7 @@ class OfflineQueue:
                 return FlushResult(items=items, pending=pending, dry_run=True)
             items: list[FlushItem] = []
             remaining: list[dict[str, Any]] = []
-            ok = failed = 0
+            ok = skipped = failed = 0
             stopped = False
             reason = ""
             changed = False
@@ -680,7 +798,13 @@ class OfflineQueue:
                     remaining.append(raw)
                     continue
                 try:
-                    result = _replay(remote, entry)
+                    note = _precheck(remote, entry)
+                    if note is not None:
+                        skipped += 1
+                        items.append(FlushItem(entry, "skipped", note))
+                        changed = True
+                        continue
+                    result, extra = _replay(remote, entry)
                 except CoordUnreachable as exc:
                     stopped, reason = True, str(exc)
                     items.append(FlushItem(entry, "pending", reason))
@@ -701,22 +825,37 @@ class OfflineQueue:
                     remaining.append(raw)
                     continue
                 ok += 1
-                items.append(FlushItem(entry, "ok", _replay_detail(result)))
+                items.append(FlushItem(entry, "ok", _replay_detail(result) + extra))
                 changed = True
             data["entries"] = remaining
             if changed:
                 self._save(data)
             pending = sum(1 for raw in remaining if raw.get("status") == "pending")
             return FlushResult(
-                items=items, ok=ok, failed=failed, pending=pending, stopped=stopped, reason=reason
+                items=items,
+                ok=ok,
+                skipped=skipped,
+                failed=failed,
+                pending=pending,
+                stopped=stopped,
+                reason=reason,
             )
 
 
 # ---- 服务端 ----
 
 
+IDEM_FILE = "idempotency.json"  # 协调目录下的幂等键表：{"version": 1, "keys": {"<action>:<idem>": {"review_id", "at"}}}
+_IDEM_LIMIT = 4096  # 幂等键表最多保留的条目数（超出时丢弃最早的）
+
+
 class CoordStore:
-    """服务端协调状态：锁表、审阅表与权限表；所有操作串行执行，避免并发读改写互相覆盖。"""
+    """服务端协调状态：锁表、审阅表、幂等键表与权限表；所有操作串行执行，避免并发读改写互相覆盖。
+
+    幂等键表（M8.12）：`open_review` / `comment_review` 带 idem 时把 `<action>:<idem>` 记为已执行
+    并指向对应审阅 id（持久化到 <coord_root>/idempotency.json，服务重启后仍有效）；同一个键再次到达时
+    不再重复发起 / 评论，直接返回已有审阅（replayed=True）。
+    """
 
     def __init__(self, root: str | Path, members: str | Path | None = None) -> None:
         self.root = Path(root)
@@ -725,6 +864,43 @@ class CoordStore:
         self.locks = LockManager(self.root / "locks.json")
         self.reviews = ReviewManager(self.root / "reviews.json", self.policy)
         self._mutex = threading.Lock()
+        self._idem_path = self.root / IDEM_FILE
+        self._idem = self._load_idem()
+
+    # ---- 幂等键表 ----
+
+    def _load_idem(self) -> dict[str, dict[str, str]]:
+        if not self._idem_path.is_file():
+            return {}
+        try:
+            data = json.loads(self._idem_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        keys = data.get("keys") if isinstance(data, dict) else None
+        if not isinstance(keys, dict):
+            return {}
+        return {str(k): dict(v) for k, v in keys.items() if isinstance(v, dict)}
+
+    def _save_idem(self) -> None:
+        payload = json.dumps({"version": 1, "keys": dict(sorted(self._idem.items()))}, ensure_ascii=False, indent=2)
+        _atomic_write(self._idem_path, (payload + "\n").encode("utf-8"))
+
+    def _idem_review(self, action: str, idem: str) -> Review | None:
+        """幂等键对应的已有审阅；键不存在或审阅已不在（被删）时返回 None。"""
+        raw = self._idem.get(f"{action}:{idem}")
+        if not raw:
+            return None
+        try:
+            return self.reviews.get(str(raw.get("review_id", "")))
+        except ReviewError:
+            return None
+
+    def _remember_idem(self, action: str, idem: str, review_id: str) -> None:
+        self._idem[f"{action}:{idem}"] = {"review_id": review_id, "at": _now()}
+        if len(self._idem) > _IDEM_LIMIT:
+            keep = sorted(self._idem.items(), key=lambda item: str(item[1].get("at", "")))[-_IDEM_LIMIT:]
+            self._idem = dict(keep)
+        self._save_idem()
 
     # ---- 锁 ----
 
@@ -770,13 +946,31 @@ class CoordStore:
         with self._mutex:
             return self.reviews.get(review_id)
 
-    def open_review(self, actor: str, asset: str, rev_from: str, rev_to: str, title: str = "") -> Review:
+    def open_review(
+        self, actor: str, asset: str, rev_from: str, rev_to: str, title: str = "", idem: str = ""
+    ) -> tuple[Review, bool]:
+        """发起审阅，返回 (审阅, 是否幂等重放)；带 idem 时同一个幂等键只创建一次。"""
         with self._mutex:
-            return self.reviews.open(actor, asset, rev_from, rev_to, title)
+            if idem:
+                existing = self._idem_review("review.open", idem)
+                if existing is not None:
+                    return existing, True
+            review = self.reviews.open(actor, asset, rev_from, rev_to, title)
+            if idem:
+                self._remember_idem("review.open", idem, review.id)
+            return review, False
 
-    def comment_review(self, actor: str, review_id: str, body: str) -> Review:
+    def comment_review(self, actor: str, review_id: str, body: str, idem: str = "") -> tuple[Review, bool]:
+        """添加评论，返回 (审阅, 是否幂等重放)；带 idem 时同一个幂等键只追加一次评论。"""
         with self._mutex:
-            return self.reviews.comment(actor, review_id, body)
+            if idem:
+                existing = self._idem_review("review.comment", idem)
+                if existing is not None and existing.id == review_id:
+                    return existing, True
+            review = self.reviews.comment(actor, review_id, body)
+            if idem:
+                self._remember_idem("review.comment", idem, review_id)
+            return review, False
 
     def decide_review(self, actor: str, review_id: str, verdict: str, note: str = "") -> Review:
         with self._mutex:
