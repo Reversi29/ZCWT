@@ -8,8 +8,14 @@
 提取为通用配方 IR：sketch.circle(radius) + feature.extrude(depth)，
 重放内核把配方执行为确定性的圆柱结果 JSON。
 
-演示内核还支持矩形拉伸（长方体）：sketch.rectangle(width, height) + feature.extrude(depth)，
-对应 box_ir() 构造的配方，结果为 {"shape": "box", width, height, depth, ...}。
+演示内核还支持：
+- 矩形拉伸（长方体）：sketch.rectangle(width, height) + feature.extrude(depth)，
+  对应 box_ir() 构造的配方，结果为 {"shape": "box", width, height, depth, ...}；
+- 旋转（回转体）：单个草图（circle 或 rectangle）+ feature.revolve(angle=360, axis="Z")，
+  草图位于含轴的平面：x 为到旋转轴（x = 0 的 Z 轴）的径向坐标，y 为沿轴的高度，绕 Z 轴整周旋转。
+  圆：圆心在轴上 → 球体（sphere）；圆心离轴 d 且 d > r → 圆环（torus）；d ≤ r → 报错（与轴相交）。
+  矩形：内缘贴轴 → 实心圆柱（cylinder）；内缘离轴 → 圆管（tube）；跨轴 → 报错。
+  对应 sphere_ir() / torus_ir() / tube_ir() 构造的配方。
 """
 
 from __future__ import annotations
@@ -91,11 +97,114 @@ def box_ir(width: float, height: float, depth: float, asset_id: str = "box-001")
     }
 
 
+def _revolve_ir(sketch: dict[str, Any], name: str, asset_id: str) -> dict[str, Any]:
+    return {
+        "irVersion": "0.1",
+        "asset": {"id": asset_id, "name": name, "units": "mm"},
+        "nodes": [
+            sketch,
+            {
+                "id": "n2",
+                "op": "feature.revolve",
+                "inputs": ["n1"],
+                "params": {"angle": 360, "axis": "Z"},
+                "meta": {"label": "旋转"},
+            },
+        ],
+        "output": "n2",
+    }
+
+
+def sphere_ir(radius: float, asset_id: str = "sphere-001") -> dict[str, Any]:
+    """构造球体的配方 IR：圆心在旋转轴上的圆（radius）+ 绕 Z 轴整周旋转。"""
+    sketch = {
+        "id": "n1",
+        "op": "sketch.circle",
+        "inputs": [],
+        "params": {"center": [0, 0], "radius": radius},
+        "meta": {"label": "圆"},
+    }
+    return _revolve_ir(sketch, "球体", asset_id)
+
+
+def torus_ir(major_radius: float, minor_radius: float, asset_id: str = "torus-001") -> dict[str, Any]:
+    """构造圆环的配方 IR：圆心离轴 major_radius、半径 minor_radius 的圆 + 绕 Z 轴整周旋转。"""
+    sketch = {
+        "id": "n1",
+        "op": "sketch.circle",
+        "inputs": [],
+        "params": {"center": [major_radius, 0], "radius": minor_radius},
+        "meta": {"label": "圆（偏心）"},
+    }
+    return _revolve_ir(sketch, "圆环", asset_id)
+
+
+def tube_ir(outer_radius: float, inner_radius: float, height: float, asset_id: str = "tube-001") -> dict[str, Any]:
+    """构造圆管 / 圆柱的配方 IR：径向宽度 (outer - inner)、高 height 的矩形 + 绕 Z 轴整周旋转。
+
+    inner_radius = 0 时矩形内缘贴轴，结果为实心圆柱（radius = outer_radius）。
+    """
+    width = outer_radius - inner_radius
+    center_x = (outer_radius + inner_radius) / 2
+    sketch = {
+        "id": "n1",
+        "op": "sketch.rectangle",
+        "inputs": [],
+        "params": {"center": [center_x, 0], "width": width, "height": height},
+        "meta": {"label": "剖面矩形"},
+    }
+    return _revolve_ir(sketch, "圆管", asset_id)
+
+
+def _center_x(node_id: str, params: dict[str, Any], named: dict[str, Any]) -> float:
+    """草图圆心的 x 坐标（到旋转轴的距离）；center 缺省 [0, 0]，元素可写 @name 引用具名参数。"""
+    raw = params.get("center")
+    if raw is None:
+        return 0.0
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError(f"节点 {node_id} 的 center 不合法：{raw!r}")
+    values = []
+    for value in raw:
+        if isinstance(value, str) and value.startswith("@"):
+            name = value[1:]
+            if name not in named:
+                raise ValueError(f"未定义参数：{name}")
+            value = named[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"节点 {node_id} 的 center 不合法：{raw!r}")
+        values.append(float(value))
+    return values[0]
+
+
+def _revolve(node_id: str, base: dict[str, Any]) -> dict[str, Any]:
+    """把草图绕 Z 轴整周旋转成回转体（球 / 圆环 / 圆柱 / 圆管）。"""
+    cx = float(base.get("cx", 0.0))
+    if base["shape"] == "circle":
+        radius = base["radius"]
+        distance = abs(cx)
+        if distance <= 1e-9:
+            return {"shape": "sphere", "radius": radius}
+        if distance <= radius:
+            raise ValueError(
+                f"节点 {node_id} 的圆与旋转轴相交（圆心到轴距离 {distance:g} ≤ 半径 {radius:g}）"
+            )
+        return {"shape": "torus", "major_radius": distance, "minor_radius": radius}
+    width, height = base["width"], base["height"]
+    inner, outer = cx - width / 2, cx + width / 2
+    if outer <= 0:  # 矩形在轴左侧：镜像到右侧（旋转对称）
+        inner, outer = -outer, -inner
+    if inner < -1e-9:
+        raise ValueError(f"节点 {node_id} 的矩形与旋转轴相交（内缘到轴距离 {inner:g}）")
+    if inner <= 1e-9:  # 内缘贴轴 → 实心圆柱
+        return {"shape": "cylinder", "radius": outer, "height": height}
+    return {"shape": "tube", "outer_radius": outer, "inner_radius": inner, "height": height}
+
+
 class CylinderKernel:
-    """纯 Python 演示内核：支持 sketch.circle / sketch.rectangle 与 feature.extrude（圆柱、长方体）。"""
+    """纯 Python 演示内核：草图（圆 / 矩形）+ feature.extrude（圆柱、长方体）或 feature.revolve（回转体）。"""
 
     name = "zcwt.kernel.cylinder"
-    _OPS = frozenset({"sketch.circle", "sketch.rectangle", "feature.extrude"})
+    _OPS = frozenset({"sketch.circle", "sketch.rectangle", "feature.extrude", "feature.revolve"})
 
     def supports(self, op: str) -> bool:
         return op in self._OPS
@@ -113,15 +222,24 @@ class CylinderKernel:
                 radius = self._resolve(p.get("radius"), params)
                 if not isinstance(radius, (int, float)) or radius <= 0:
                     raise ValueError(f"节点 {node['id']} 的 radius 不合法：{radius!r}")
-                shapes[node["id"]] = {"shape": "circle", "radius": float(radius)}
+                shapes[node["id"]] = {
+                    "shape": "circle",
+                    "radius": float(radius),
+                    "cx": _center_x(node["id"], p, params),
+                }
             elif op == "sketch.rectangle":
                 width = self._resolve(p.get("width"), params)
                 height = self._resolve(p.get("height"), params)
                 for label, value in (("width", width), ("height", height)):
                     if not isinstance(value, (int, float)) or value <= 0:
                         raise ValueError(f"节点 {node['id']} 的 {label} 不合法：{value!r}")
-                shapes[node["id"]] = {"shape": "rectangle", "width": float(width), "height": float(height)}
-            else:  # feature.extrude
+                shapes[node["id"]] = {
+                    "shape": "rectangle",
+                    "width": float(width),
+                    "height": float(height),
+                    "cx": _center_x(node["id"], p, params),
+                }
+            elif op == "feature.extrude":
                 src = node.get("inputs", [])
                 base = shapes.get(src[0], {}) if len(src) == 1 else {}
                 if base.get("shape") not in ("circle", "rectangle"):
@@ -138,6 +256,22 @@ class CylinderKernel:
                         "height": base["height"],
                         "depth": float(depth),
                     }
+            else:  # feature.revolve
+                src = node.get("inputs", [])
+                base = shapes.get(src[0], {}) if len(src) == 1 else {}
+                if base.get("shape") not in ("circle", "rectangle"):
+                    raise ValueError(f"节点 {node['id']} 需要恰好一个圆形或矩形输入")
+                axis = p.get("axis", "Z")
+                if not isinstance(axis, str) or axis.upper() != "Z":
+                    raise ValueError(
+                        f"节点 {node['id']} 的 axis 不合法：{axis!r}（演示内核只支持绕 Z 轴旋转）"
+                    )
+                angle = self._resolve(p.get("angle", 360), params)
+                if isinstance(angle, bool) or not isinstance(angle, (int, float)) or angle != 360:
+                    raise ValueError(
+                        f"节点 {node['id']} 的 angle 不合法：{angle!r}（演示内核只支持整周 360°）"
+                    )
+                shapes[node["id"]] = _revolve(node["id"], base)
 
         output = doc.get("output")
         out_ids = [output] if isinstance(output, str) else list(output or [])
@@ -180,12 +314,46 @@ def _solid(spec: dict[str, Any]) -> dict[str, Any]:
             "surface_area": round(2 * (w * h + w * d + h * d), 6),
             "bbox": [round(w, 6), round(h, 6), round(d, 6)],
         }
-    r, h = spec["radius"], spec["height"]
-    return {
-        "shape": "cylinder",
-        "radius": round(r, 6),
-        "height": round(h, 6),
-        "volume": round(math.pi * r * r * h, 6),
-        "surface_area": round(2 * math.pi * r * (r + h), 6),
-        "bbox": [round(2 * r, 6), round(2 * r, 6), round(h, 6)],
-    }
+    if spec["shape"] == "sphere":
+        r = spec["radius"]
+        return {
+            "shape": "sphere",
+            "radius": round(r, 6),
+            "volume": round(4 / 3 * math.pi * r**3, 6),
+            "surface_area": round(4 * math.pi * r * r, 6),
+            "bbox": [round(2 * r, 6), round(2 * r, 6), round(2 * r, 6)],
+        }
+    if spec["shape"] == "torus":
+        major, minor = spec["major_radius"], spec["minor_radius"]
+        return {
+            "shape": "torus",
+            "major_radius": round(major, 6),
+            "minor_radius": round(minor, 6),
+            "volume": round(2 * math.pi**2 * major * minor * minor, 6),
+            "surface_area": round(4 * math.pi**2 * major * minor, 6),
+            "bbox": [round(2 * (major + minor), 6), round(2 * (major + minor), 6), round(2 * minor, 6)],
+        }
+    if spec["shape"] == "tube":
+        outer, inner, height = spec["outer_radius"], spec["inner_radius"], spec["height"]
+        return {
+            "shape": "tube",
+            "outer_radius": round(outer, 6),
+            "inner_radius": round(inner, 6),
+            "height": round(height, 6),
+            "volume": round(math.pi * (outer * outer - inner * inner) * height, 6),
+            "surface_area": round(
+                2 * math.pi * (outer + inner) * height + 2 * math.pi * (outer * outer - inner * inner), 6
+            ),
+            "bbox": [round(2 * outer, 6), round(2 * outer, 6), round(height, 6)],
+        }
+    if spec["shape"] == "cylinder":
+        r, h = spec["radius"], spec["height"]
+        return {
+            "shape": "cylinder",
+            "radius": round(r, 6),
+            "height": round(h, 6),
+            "volume": round(math.pi * r * r * h, 6),
+            "surface_area": round(2 * math.pi * r * (r + h), 6),
+            "bbox": [round(2 * r, 6), round(2 * r, 6), round(h, 6)],
+        }
+    raise ValueError(f"未知的几何结果类型：{spec.get('shape')!r}")

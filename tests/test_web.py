@@ -26,7 +26,15 @@ from zcwt.core.coord import CoordRemote
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.users import UserStore, UserStoreError
 from zcwt.core.web import RepoWebServer
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, box_ir, cylinder_ir
+from zcwt.drivers.cylinder import (
+    CylinderDriver,
+    CylinderKernel,
+    box_ir,
+    cylinder_ir,
+    sphere_ir,
+    torus_ir,
+    tube_ir,
+)
 from zcwt.sdk.driver import DriverError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,9 +139,11 @@ def test_page_served(web):
     assert "set-write-token" in html and "X-ZCWT-Actor" in html
     # 每用户登录界面与接口
     assert "login-token" in html and "/api/auth" in html and "/api/me" in html and "logout-btn" in html
-    # 预览：文本预览接口、内联内容与模型 SVG（圆柱 / 长方体）、PDF iframe
+    # 预览：文本预览接口、内联内容与模型 SVG（圆柱 / 长方体 / 回转体）、PDF iframe
     assert 'assetPath(detail.id, "preview")' in html and "inline=1" in html and "renderCylinder" in html
     assert "renderBox" in html and "modelFromRecipe" in html and "paramValue" in html
+    assert "revolveParams" in html and "revolvePair" in html and "sketchCenterX" in html
+    assert "renderSphere" in html and "renderTorus" in html and "renderTube" in html
     assert 'p.preview === "pdf"' in html and 'el("iframe"' in html
     # 资产列表：搜索框、kind 过滤、分页按钮
     assert 'id="asset-q"' in html and 'id="asset-kind"' in html and 'id="asset-next"' in html
@@ -1724,6 +1734,21 @@ def test_preview_modes(repo, web):
     status, detail, _ = _call(web, "/api/assets/box-001")
     assert status == 200 and detail["recipe"] == repo.read_recipe("box-001")
     assert [n["op"] for n in detail["recipe"]["nodes"]] == ["sketch.rectangle", "feature.extrude"]
+
+    # 旋转体配方（单草图 + feature.revolve）：球 / 圆环 / 圆管同样可提交、可重放，/preview 仍为 recipe / none
+    for asset, recipe in (
+        ("sphere-001", sphere_ir(10)),
+        ("torus-001", torus_ir(20, 5)),
+        ("tube-001", tube_ir(10, 6, 20)),
+    ):
+        repo.commit_asset(asset, recipe, CylinderKernel(), f"feat: {asset}")
+        status, data, _ = _call(web, f"/api/assets/{asset}/preview")
+        assert status == 200 and data["kind"] == "recipe" and data["preview"] == "none", asset
+        status, detail, _ = _call(web, f"/api/assets/{asset}")
+        assert status == 200 and detail["recipe"] == recipe, asset
+        assert [n["op"] for n in detail["recipe"]["nodes"]] == [recipe["nodes"][0]["op"], "feature.revolve"], asset
+        status, verify, _ = _call(web, f"/api/assets/{asset}/verify")
+        assert status == 200 and verify["ok"] is True, asset
 
     # PDF：类型注册表里没有 pdf 类型，按魔数 %PDF- 兜底识别（与声明类型为 binary / asset 等无关）
     pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"

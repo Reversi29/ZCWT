@@ -199,6 +199,9 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .model-svg .face-left{fill:rgba(47,111,235,.13);stroke:var(--accent);stroke-width:1.5}
 .model-svg .face-right{fill:rgba(47,111,235,.05);stroke:var(--accent);stroke-width:1.5}
 .model-svg .hidden{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
+.model-svg .axis{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
+.model-svg .equator{fill:none;stroke:var(--accent);stroke-width:1.2}
+.model-svg .hole{fill:var(--bg);stroke:var(--accent);stroke-width:1.5}
 .model-svg .dim{fill:none;stroke:var(--muted);stroke-width:1}
 .model-svg text{fill:var(--text);font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 </style>
@@ -601,7 +604,7 @@ function renderDetail(detail) {
   loadPreview(detail, pbox);
 }
 
-// ---- 预览：文本、图片 / 音频 / 视频 / PDF（内联内容）、配方模型（圆柱 / 长方体 SVG） ----
+// ---- 预览：文本、图片 / 音频 / 视频 / PDF（内联内容）、配方模型（圆柱 / 长方体 / 回转体 SVG） ----
 
 function releasePreview() {
   if (previewUrl) {
@@ -625,11 +628,18 @@ async function loadPreview(detail, box) {
   try {
     if (detail.kind === "recipe") {
       const model = modelFromRecipe(detail.recipe);
-      if (model) {
-        box.replaceChildren(model.shape === "box" ? renderBox(model) : renderCylinder(model));
+      const node = model && {
+        box: renderBox,
+        cylinder: renderCylinder,
+        sphere: renderSphere,
+        torus: renderTorus,
+        tube: renderTube,
+      }[model.shape];
+      if (node) {
+        box.replaceChildren(node(model));
         return;
       }
-      box.replaceChildren(el("p", { class: "muted" }, "该配方暂无内嵌预览（目前只支持单圆柱 / 长方体：sketch.circle 或 sketch.rectangle + feature.extrude）。"));
+      box.replaceChildren(el("p", { class: "muted" }, "该配方暂无内嵌预览（目前只支持单草图 + feature.extrude 的圆柱 / 长方体，或单草图 + feature.revolve 的球 / 圆环 / 圆管 / 圆柱）。"));
       return;
     }
     const p = await api(assetPath(detail.id, "preview"));
@@ -724,8 +734,59 @@ function boxParams(recipe) {
   return { shape: "box", w, h, d: pair.depth, units: pair.units };
 }
 
+function revolvePair(recipe, sketchOp) {
+  // 识别"单个草图 + feature.revolve"的两节点配方；输出必须是旋转节点且输入是那张草图。
+  // 演示内核只支持整周 360° 绕 Z 轴（angle 缺省 360、axis 缺省 "Z"）
+  if (!recipe || !Array.isArray(recipe.nodes) || recipe.nodes.length !== 2) return null;
+  const sketch = recipe.nodes.find((n) => n && n.op === sketchOp);
+  const revolve = recipe.nodes.find((n) => n && n.op === "feature.revolve");
+  if (!sketch || !revolve || recipe.output !== revolve.id) return null;
+  if (!Array.isArray(revolve.inputs) || revolve.inputs.length !== 1 || revolve.inputs[0] !== sketch.id) return null;
+  const p = revolve.params || {};
+  const angle = p.angle === undefined || p.angle === null ? 360 : paramValue(recipe, p.angle);
+  if (angle !== 360) return null;
+  const axis = p.axis === undefined || p.axis === null ? "Z" : p.axis;
+  if (typeof axis !== "string" || axis.toUpperCase() !== "Z") return null;
+  return { recipe, sketch, units: (recipe.asset && recipe.asset.units) || "" };
+}
+
+function sketchCenterX(recipe, sketch) {
+  // 草图圆心的 x 坐标：旋转体草图位于含轴平面，x 是到旋转轴（x = 0 的 Z 轴）的径向坐标；
+  // center 缺省 [0, 0]，元素可写 @name 引用具名参数（与内核 _center_x 一致）
+  const raw = sketch.params && sketch.params.center;
+  if (raw === undefined || raw === null) return 0;
+  if (!Array.isArray(raw) || raw.length !== 2) return NaN;
+  const x = paramValue(recipe, raw[0]), y = paramValue(recipe, raw[1]);
+  return Number.isFinite(x) && Number.isFinite(y) ? x : NaN;
+}
+
+function revolveParams(recipe) {
+  // 回转体配方：单个草图 + feature.revolve（规则与演示内核 _revolve 一致）
+  const circle = revolvePair(recipe, "sketch.circle");
+  if (circle) {
+    const r = paramValue(circle.recipe, circle.sketch.params && circle.sketch.params.radius);
+    const cx = sketchCenterX(circle.recipe, circle.sketch);
+    if (!Number.isFinite(r) || r <= 0 || !Number.isFinite(cx)) return null;
+    const d = Math.abs(cx);
+    if (d <= 1e-9) return { shape: "sphere", r, units: circle.units };       // 圆心在轴上 → 球体
+    if (d <= r) return null;                                                  // 与轴相交：内核报错，不画
+    return { shape: "torus", R: d, r, units: circle.units };                  // 圆心离轴 → 圆环
+  }
+  const rect = revolvePair(recipe, "sketch.rectangle");
+  if (!rect) return null;
+  const w = paramValue(rect.recipe, rect.sketch.params && rect.sketch.params.width);
+  const h = paramValue(rect.recipe, rect.sketch.params && rect.sketch.params.height);
+  const cx = sketchCenterX(rect.recipe, rect.sketch);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0 || !Number.isFinite(cx)) return null;
+  let inner = cx - w / 2, outer = cx + w / 2;
+  if (outer <= 0) { inner = -outer; outer = -inner; }  // 矩形在轴左侧：镜像到右侧
+  if (inner < -1e-9) return null;                      // 跨轴：内核报错，不画
+  if (inner <= 1e-9) return { shape: "cylinder", r: outer, h, units: rect.units };  // 内缘贴轴 → 实心圆柱
+  return { shape: "tube", outer, inner, h, units: rect.units };
+}
+
 function modelFromRecipe(recipe) {
-  return cylinderParams(recipe) || boxParams(recipe);
+  return cylinderParams(recipe) || boxParams(recipe) || revolveParams(recipe);
 }
 
 function svgEl(tag, attrs, ...children) {
@@ -836,6 +897,144 @@ function renderBox(model) {
   svg.append(svgEl("text", { x: f(md[0] + 10), y: f(md[1] + 4), "text-anchor": "start", "dominant-baseline": "middle" }, "d = " + f(d) + unit));
   return el("div", { class: "preview-model" }, svg,
     el("div", { class: "caption" }, "配方模型预览（长方体）：w = " + f(w) + "，h = " + f(h) + "，d = " + f(d) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图"));
+}
+
+function renderSphere(model) {
+  // 球体（圆心在轴上的圆绕 Z 轴整周旋转）：正投影圆 + 赤道椭圆（前半实线、后半虚线）+ 竖直旋转轴 + 半径标注
+  const { r, units } = model;
+  const R = 100, ry = R * 0.28;                     // 半径映射为 100px
+  const padT = 26, padB = 20, padX = 90;
+  const width = 2 * R + 2 * padX, height = 2 * R + padT + padB;
+  const cx = padX + R, cy = padT + R;
+  const f = (v) => String(Math.round(v * 10) / 10);
+  const unit = units ? " " + units : "";
+  const svg = svgEl("svg", {
+    class: "model-svg",
+    viewBox: "0 0 " + width + " " + height,
+    width,
+    height,
+    role: "img",
+    "aria-label": "球体预览 r=" + f(r),
+  });
+  svg.append(svgEl("title", {}, "球体 r=" + f(r) + unit));
+  svg.append(svgEl("path", { class: "axis", d: "M " + f(cx) + " " + f(cy - R - 14) + " L " + f(cx) + " " + f(cy + R + 14) }));
+  svg.append(svgEl("circle", { class: "body", cx: f(cx), cy: f(cy), r: f(R) }));
+  svg.append(svgEl("path", {
+    class: "hidden",
+    d: "M " + f(cx - R) + " " + f(cy) + " A " + f(R) + " " + f(ry) + " 0 0 1 " + f(cx + R) + " " + f(cy),
+  }));
+  svg.append(svgEl("path", {
+    class: "equator",
+    d: "M " + f(cx - R) + " " + f(cy) + " A " + f(R) + " " + f(ry) + " 0 0 0 " + f(cx + R) + " " + f(cy),
+  }));
+  svg.append(svgEl("path", { class: "dim", d: "M " + f(cx) + " " + f(cy) + " L " + f(cx + R) + " " + f(cy) }));
+  svg.append(svgEl("text", { x: f(cx + R / 2), y: f(cy - 8), "text-anchor": "middle" }, "r = " + f(r) + unit));
+  return el("div", { class: "preview-model" }, svg,
+    el("div", { class: "caption" }, "配方模型预览（球体）：r = " + f(r) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的示意图"));
+}
+
+function renderTorus(model) {
+  // 圆环（圆心离轴的圆绕 Z 轴整周旋转）：沿 Z 轴向下看的俯视图——外轮廓圆（R + r）、内孔圆（R − r）、
+  // 虚线中心圆（R），标注大半径 R 与小半径 r
+  const { R: major, r: minor, units } = model;
+  const scale = 100 / (major + minor);              // 外轮廓映射为 100px
+  const Ro = 100, Ri = (major - minor) * scale, Rm = major * scale;
+  const padT = 26, padB = 20, padX = 110;
+  const width = 2 * Ro + 2 * padX, height = 2 * Ro + padT + padB;
+  const cx = padX + Ro, cy = padT + Ro;
+  const f = (v) => String(Math.round(v * 10) / 10);
+  const unit = units ? " " + units : "";
+  const svg = svgEl("svg", {
+    class: "model-svg",
+    viewBox: "0 0 " + width + " " + height,
+    width,
+    height,
+    role: "img",
+    "aria-label": "圆环预览 R=" + f(major) + " r=" + f(minor),
+  });
+  svg.append(svgEl("title", {}, "圆环 R=" + f(major) + unit + " r=" + f(minor) + unit));
+  svg.append(svgEl("circle", { class: "body", cx: f(cx), cy: f(cy), r: f(Ro) }));
+  svg.append(svgEl("circle", { class: "hole", cx: f(cx), cy: f(cy), r: f(Ri) }));
+  svg.append(svgEl("circle", { class: "hidden", cx: f(cx), cy: f(cy), r: f(Rm) }));
+  // 大半径 R：中心到中心圆右端；小半径 r：中心圆顶点到外轮廓顶点
+  svg.append(svgEl("path", { class: "dim", d: "M " + f(cx) + " " + f(cy) + " L " + f(cx + Rm) + " " + f(cy) }));
+  svg.append(svgEl("text", { x: f(cx + Rm / 2), y: f(cy - 8), "text-anchor": "middle" }, "R = " + f(major) + unit));
+  svg.append(svgEl("path", { class: "dim", d: "M " + f(cx) + " " + f(cy - Rm) + " L " + f(cx) + " " + f(cy - Ro) }));
+  svg.append(svgEl("text", { x: f(cx + 8), y: f(cy - (Rm + Ro) / 2), "text-anchor": "start", "dominant-baseline": "middle" }, "r = " + f(minor) + unit));
+  return el("div", { class: "preview-model" }, svg,
+    el("div", { class: "caption" }, "配方模型预览（圆环）：R = " + f(major) + "，r = " + f(minor) + (units ? "（" + units + "）" : "") + "；沿 Z 轴俯视的示意图"));
+}
+
+function renderTube(model) {
+  // 圆管（内缘离轴的矩形绕 Z 轴整周旋转）：与圆柱相同的等轴测投影（外轮廓 r = outer），
+  // 顶面画成圆环（evenodd：外椭圆 + 内椭圆），孔内可见内壁，标注高度 h、外半径 R 与内半径 r
+  const { outer, inner, h, units } = model;
+  const rx0 = outer * Math.cos(Math.PI / 6) * Math.SQRT2;
+  const ry0 = outer * Math.sin(Math.PI / 6) * Math.SQRT2;
+  const padL = 90, padR = 96, padT = 30, padB = 14;
+  const w0 = 2 * rx0, h0 = h + 2 * ry0;
+  const k = Math.min(340 / (w0 + padL + padR), 300 / (h0 + padT + padB));
+  const rx = rx0 * k, ry = ry0 * k, H = h * k;
+  const width = Math.round(w0 * k + padL + padR);
+  const height = Math.round(h0 * k + padT + padB);
+  const cx = padL + rx;
+  const cyTop = padT + ry;
+  const cyBase = cyTop + H;
+  const rix = inner / outer * rx, riy = inner / outer * ry;
+  const hd = Math.min(riy * 1.3, H * 0.4);          // 孔内可见内壁的深度
+  const f = (v) => String(Math.round(v * 10) / 10);
+  const unit = units ? " " + units : "";
+  const svg = svgEl("svg", {
+    class: "model-svg",
+    viewBox: "0 0 " + width + " " + height,
+    width,
+    height,
+    role: "img",
+    "aria-label": "圆管预览 R=" + f(outer) + " r=" + f(inner) + " h=" + f(h),
+  });
+  svg.append(svgEl("title", {}, "圆管 R=" + f(outer) + unit + " r=" + f(inner) + unit + " h=" + f(h) + unit));
+  // 被遮挡的底面后半弧
+  svg.append(svgEl("path", {
+    class: "hidden",
+    d: "M " + f(cx - rx) + " " + f(cyBase) + " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx + rx) + " " + f(cyBase),
+  }));
+  // 外柱身
+  svg.append(svgEl("path", {
+    class: "body",
+    d: "M " + f(cx - rx) + " " + f(cyTop) + " L " + f(cx - rx) + " " + f(cyBase) +
+       " A " + f(rx) + " " + f(ry) + " 0 0 0 " + f(cx + rx) + " " + f(cyBase) + " L " + f(cx + rx) + " " + f(cyTop) + " Z",
+  }));
+  // 孔内可见内壁：内孔顶椭圆的后半弧到下沉 hd 的同一段弧之间的区域
+  svg.append(svgEl("path", {
+    class: "top",
+    d: "M " + f(cx - rix) + " " + f(cyTop) + " A " + f(rix) + " " + f(riy) + " 0 0 1 " + f(cx + rix) + " " + f(cyTop) +
+       " L " + f(cx + rix) + " " + f(cyTop + hd) +
+       " A " + f(rix) + " " + f(riy) + " 0 0 0 " + f(cx - rix) + " " + f(cyTop + hd) + " Z",
+  }));
+  // 顶面圆环：外椭圆 + 内椭圆，evenodd 挖出内孔
+  svg.append(svgEl("path", {
+    class: "top",
+    "fill-rule": "evenodd",
+    d: "M " + f(cx - rx) + " " + f(cyTop) + " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx + rx) + " " + f(cyTop) +
+       " A " + f(rx) + " " + f(ry) + " 0 0 1 " + f(cx - rx) + " " + f(cyTop) + " Z" +
+       " M " + f(cx - rix) + " " + f(cyTop) + " A " + f(rix) + " " + f(riy) + " 0 0 0 " + f(cx + rix) + " " + f(cyTop) +
+       " A " + f(rix) + " " + f(riy) + " 0 0 0 " + f(cx - rix) + " " + f(cyTop) + " Z",
+  }));
+  // 高度标注：左侧尺寸线
+  const dx = cx - rx - 20;
+  svg.append(svgEl("path", {
+    class: "dim",
+    d: "M " + f(dx) + " " + f(cyTop) + " L " + f(dx) + " " + f(cyBase) +
+       " M " + f(dx - 5) + " " + f(cyTop) + " L " + f(dx + 5) + " " + f(cyTop) +
+       " M " + f(dx - 5) + " " + f(cyBase) + " L " + f(dx + 5) + " " + f(cyBase),
+  }));
+  svg.append(svgEl("text", { x: f(dx - 6), y: f(cyTop + H / 2), "text-anchor": "end", "dominant-baseline": "middle" }, "h = " + f(h) + unit));
+  // 外半径 R（顶面圆心到外椭圆右端）与内半径 r（圆心到内椭圆右端）
+  svg.append(svgEl("path", { class: "dim", d: "M " + f(cx) + " " + f(cyTop) + " L " + f(cx + rx) + " " + f(cyTop) }));
+  svg.append(svgEl("text", { x: f(cx + rx / 2), y: f(cyTop - ry - 7), "text-anchor": "middle" }, "R = " + f(outer) + unit));
+  svg.append(svgEl("text", { x: f(cx + rx + 10), y: f(cyTop + 4), "text-anchor": "start", "dominant-baseline": "middle" }, "r = " + f(inner) + unit));
+  return el("div", { class: "preview-model" }, svg,
+    el("div", { class: "caption" }, "配方模型预览（圆管）：R = " + f(outer) + "，r = " + f(inner) + "，h = " + f(h) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图"));
 }
 
 async function runLog(detail, out) {

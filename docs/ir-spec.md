@@ -73,7 +73,11 @@
 语义约定：
 
 - 内置演示内核（`zcwt.kernel.cylinder`）与仓库服务网页预览目前认的草图 / 特征参数：`sketch.circle` 为 `center`、`radius`；
-  `sketch.rectangle` 为 `center`、`width`、`height`（2D 草图的宽与高）；`feature.extrude` 为 `depth`、`direction`。参数可写 `@name` 引用 `parameters`。
+  `sketch.rectangle` 为 `center`、`width`、`height`（2D 草图的宽与高）；`feature.extrude` 为 `depth`、`direction`；
+  `feature.revolve` 为 `angle`（度，缺省 360，演示内核只支持整周 360）与 `axis`（缺省 `"Z"`，只支持绕 Z 轴）。参数可写 `@name` 引用 `parameters`（`center` 的每个元素也可以）。
+- 旋转体（回转体）语义：草图位于含轴平面，`center[0]` 是到旋转轴（`x = 0` 的 Z 轴）的径向坐标，`center[1]` 是沿轴高度（演示内核只把草图绕轴整周旋转，沿轴位置不改变结果）。
+  圆：圆心在轴上（`center[0] = 0`）→ 球体（`sphere`）；圆心离轴 `d > radius` → 圆环（`torus`，`major_radius = d`）；`d ≤ radius` 与轴相交，报错。
+  矩形：内缘（`center[0] − width / 2`）贴轴 → 实心圆柱（`cylinder`）；内缘离轴 → 圆管（`tube`）；跨轴报错；矩形整体在轴左侧按镜像处理（旋转对称）。
 - 核心算子只保证 **B-rep 精确几何**语义；网格类资产走独立算子族，不混用。
 - 每个算子必须带能力声明（capability），重放内核不支持时不得静默降级。
 

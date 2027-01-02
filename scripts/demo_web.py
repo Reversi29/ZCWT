@@ -24,7 +24,15 @@ sys.path.insert(0, str(ROOT / "src"))
 from zcwt.core.repo import Repo  # noqa: E402
 from zcwt.core.users import UserStore  # noqa: E402
 from zcwt.core.web import RepoWebServer  # noqa: E402
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, box_ir, cylinder_ir  # noqa: E402
+from zcwt.drivers.cylinder import (  # noqa: E402
+    CylinderDriver,
+    CylinderKernel,
+    box_ir,
+    cylinder_ir,
+    sphere_ir,
+    torus_ir,
+    tube_ir,
+)
 
 READ_TOKEN = "read"  # 共享只读令牌（给只读脚本用）
 WRITE_TOKEN = "write"  # 共享写令牌（兼容旧方式）
@@ -152,6 +160,9 @@ def main() -> None:
         repo.commit_content("img-001", _png(8, 8), "image", "feat: 示意图")
         repo.commit_content("pdf-001", _pdf("ZCWT PDF preview"), "binary", "feat: 说明书")
         repo.commit_asset("box-001", box_ir(40, 24, 16, asset_id="box-001"), kernel, "feat: 长方体 w=40 h=24 d=16")
+        repo.commit_asset("sphere-001", sphere_ir(10), kernel, "feat: 球体 r=10（圆 + 旋转）")
+        repo.commit_asset("torus-001", torus_ir(20, 5), kernel, "feat: 圆环 R=20 r=5（偏心圆 + 旋转）")
+        repo.commit_asset("tube-001", tube_ir(10, 6, 20), kernel, "feat: 圆管 R=10 r=6 h=20（矩形 + 旋转）")
 
         # 在 topic 分支上改论文并新增一个资产，在 master 上改同一篇论文的另一处，稍后经 API 三路合并
         _git(repo.root, "checkout", "-b", "topic")
@@ -222,6 +233,11 @@ def main() -> None:
             status, preview = _get(server.url + "/api/assets/box-001/preview", token=READ_TOKEN)
             print(f"预览 box-001：kind={preview['kind']}  preview={preview['preview']}  size={preview['size']}"
                   "（长方体模型由网页按配方绘制）")
+            for asset in ("sphere-001", "torus-001", "tube-001"):
+                status, preview = _get(server.url + f"/api/assets/{asset}/preview", token=READ_TOKEN)
+                status, verify = _get(server.url + f"/api/assets/{asset}/verify", token=READ_TOKEN)
+                print(f"预览 {asset}：kind={preview['kind']}  preview={preview['preview']}  "
+                      f"校验 ok={verify['ok']}  重放={verify['rebuild_hash'][:23]}…（回转体模型由网页按配方绘制）")
             status, headers = _head(server, "/api/assets/img-001/content?inline=1", token=READ_TOKEN)
             print(f"内联 img-001：HTTP {status}  Content-Type={headers.get('content-type')}  "
                   f"Disposition={headers.get('content-disposition')}  CSP={headers.get('content-security-policy')}")
