@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 ZCWT
-"""仓库服务测试：JSON API（读 + 写）、单页网页、内容流式下载与校验、预览（内联 MIME / 文本预览）、
+"""仓库服务测试：JSON API（读 + 写）、单页网页、内容流式下载与校验、预览（内联 MIME / 文本 / PDF / 模型）、
 锁 / 审阅（本地与协调服务、不可达降级）、token 与写令牌鉴权、每用户登录（令牌绑定操作者）、
 RBAC、方法约束、空仓库与 CLI serve。"""
 
@@ -26,7 +26,7 @@ from zcwt.core.coord import CoordRemote
 from zcwt.core.repo import Repo, RepoError
 from zcwt.core.users import UserStore, UserStoreError
 from zcwt.core.web import RepoWebServer
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, cylinder_ir
+from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, box_ir, cylinder_ir
 from zcwt.sdk.driver import DriverError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,8 +131,10 @@ def test_page_served(web):
     assert "set-write-token" in html and "X-ZCWT-Actor" in html
     # 每用户登录界面与接口
     assert "login-token" in html and "/api/auth" in html and "/api/me" in html and "logout-btn" in html
-    # 预览：文本预览接口、内联内容与模型 SVG
+    # 预览：文本预览接口、内联内容与模型 SVG（圆柱 / 长方体）、PDF iframe
     assert 'assetPath(detail.id, "preview")' in html and "inline=1" in html and "renderCylinder" in html
+    assert "renderBox" in html and "modelFromRecipe" in html and "paramValue" in html
+    assert 'p.preview === "pdf"' in html and 'el("iframe"' in html
 
     status, body, headers = _raw(web, "HEAD", "/")
     assert status == 200 and body == b""
@@ -153,7 +155,7 @@ def test_repo_info(web, repo):
     status, info, headers = _call(web, "/api/repo")
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert info["service"] == "zcwt-web" and info["version"] == "0.3"
+    assert info["service"] == "zcwt-web" and info["version"] == "0.4"
     assert info["repo"] == "repo"
     assert info["head"] == repo.head()
     assert info["branch"] == repo.branch()
@@ -1483,18 +1485,24 @@ def test_sniff_mime():
         _sniff_mime(b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>') == "image/svg+xml"
     )
     assert _sniff_mime(b"  <!-- c -->\n<svg viewBox='0 0 1 1'></svg>") == "image/svg+xml"
-    # 识别不了：空内容、纯文本、只是恰好以 BM 开头、HTML
+    assert _sniff_mime(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n") == "application/pdf"
+    assert _sniff_mime(b"%PDF-1.4") == "application/pdf"
+    # 识别不了：空内容、纯文本、只是恰好以 BM 开头、HTML、只有 %PDF 没有连字符
     assert _sniff_mime(b"") is None
     assert _sniff_mime(PAPER) is None
     assert _sniff_mime(b"BMW is a car brand, not a bitmap") is None
     assert _sniff_mime(b"<html><body>no svg</body></html>") is None
+    assert _sniff_mime(b"%PDF without hyphen") is None
+    assert _sniff_mime(b"see %PDF-1.4 inside text") is None
 
 
 def test_content_inline_mime(repo, web):
     png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
     svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
     repo.commit_content("img-001", png, "image", "feat: png")
     repo.commit_content("img-002", svg, "image", "feat: svg")
+    repo.commit_content("pdf-001", pdf, "binary", "feat: pdf")
 
     # 默认仍是附件下载，不带 CSP
     status, body, headers = _raw(web, "GET", "/api/assets/img-001/content")
@@ -1515,6 +1523,16 @@ def test_content_inline_mime(repo, web):
         assert headers["X-ZCWT-Oid"] == oid
     status, body, headers = _raw(web, "GET", "/api/assets/img-002/content?inline=1")
     assert status == 200 and headers["Content-Type"] == "image/svg+xml"
+    # PDF 同样内联（sandbox 策略；默认下载时仍按附件）
+    status, body, headers = _raw(web, "GET", "/api/assets/pdf-001/content?inline=1")
+    assert status == 200 and body == pdf
+    assert headers["Content-Type"] == "application/pdf"
+    assert headers["Content-Disposition"] == 'inline; filename="pdf-001"'
+    assert headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
+    status, body, headers = _raw(web, "GET", "/api/assets/pdf-001/content")
+    assert headers["Content-Type"] == "application/octet-stream"
+    assert headers["Content-Disposition"] == 'attachment; filename="pdf-001"'
+    assert "Content-Security-Policy" not in headers
 
     # 文本、二进制、配方资产即使 inline=1 也按附件返回（不把任意内容当文档内联渲染）
     for asset in ("paper-001", "data-001", "cyl-001"):
@@ -1603,6 +1621,41 @@ def test_preview_modes(repo, web):
     assert status == 200 and data["kind"] == "recipe" and data["type"] is None
     assert data["preview"] == "none" and data["text"] is None
     assert data["size"] == int(repo.read_pointer("cyl-001")["size"])
+
+    # 长方体配方（sketch.rectangle + feature.extrude）同样可提交、可重放，/preview 仍为 recipe / none
+    repo.commit_asset("box-001", box_ir(40, 24, 16), CylinderKernel(), "feat: 长方体")
+    status, data, _ = _call(web, "/api/assets/box-001/preview")
+    assert status == 200 and data["kind"] == "recipe" and data["preview"] == "none"
+    status, detail, _ = _call(web, "/api/assets/box-001")
+    assert status == 200 and detail["recipe"] == repo.read_recipe("box-001")
+    assert [n["op"] for n in detail["recipe"]["nodes"]] == ["sketch.rectangle", "feature.extrude"]
+
+    # PDF：类型注册表里没有 pdf 类型，按魔数 %PDF- 兜底识别（与声明类型为 binary / asset 等无关）
+    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+    repo.commit_content("pdf-001", pdf, "binary", "feat: pdf")
+    repo.commit_content("pdf-002", pdf, "asset", "feat: pdf（asset 类型）")
+    for asset in ("pdf-001", "pdf-002"):
+        status, data, _ = _call(web, f"/api/assets/{asset}/preview")
+        assert status == 200 and data["preview"] == "pdf", asset
+        assert data["text"] is None and data["truncated"] is False and data["size"] == len(pdf), asset
+        assert data["type"] in ("binary", "asset")
+    # 声明为 text 的资产仍按文本预览（类型优先）；声明为 image 的 PDF 仍按 image 模式（类型优先）
+    repo.commit_content("pdf-003", pdf, "image", "feat: 类型写错的 pdf")
+    status, data, _ = _call(web, "/api/assets/pdf-003/preview")
+    assert status == 200 and data["preview"] == "image" and data["type"] == "image"
+    # 类型为 none 但内容不是 PDF：仍是 none；类型为 none 且快照缺失 / 损坏：404 / 500
+    repo.commit_content("raw-001", b"\x00\x01not a pdf", "binary", "feat: 原始字节")
+    status, data, _ = _call(web, "/api/assets/raw-001/preview")
+    assert status == 200 and data["preview"] == "none"
+    repo.commit_content("gone-002", b"%PDF-1.4\n", "binary", "feat: 将被删除")
+    repo.cas._blob_path(repo.read_pointer("gone-002")["oid"].removeprefix("sha256:")).unlink()
+    status, err, _ = _call(web, "/api/assets/gone-002/preview")
+    assert status == 404 and err["error"] == "blob_not_found"
+    repo.commit_content("bad-002", b"%PDF-1.4\n" + b"x" * 64, "binary", "feat: 将被篡改")
+    chunk = repo.cas.manifest(repo.read_pointer("bad-002")["oid"].removeprefix("sha256:"))["chunks"][0]
+    repo.cas._chunk_path(chunk).write_bytes(b"tampered")
+    status, err, _ = _call(web, "/api/assets/bad-002/preview")
+    assert status == 500 and err["error"] == "corrupt_blob"
 
     # 快照缺失 → 404 blob_not_found；内容损坏 → 500 corrupt_blob
     repo.commit_content("gone-001", b"hello\n", "text", "feat: 将被删除")

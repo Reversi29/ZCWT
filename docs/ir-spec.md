@@ -72,6 +72,8 @@
 
 语义约定：
 
+- 内置演示内核（`zcwt.kernel.cylinder`）与仓库服务网页预览目前认的草图 / 特征参数：`sketch.circle` 为 `center`、`radius`；
+  `sketch.rectangle` 为 `center`、`width`、`height`（2D 草图的宽与高）；`feature.extrude` 为 `depth`、`direction`。参数可写 `@name` 引用 `parameters`。
 - 核心算子只保证 **B-rep 精确几何**语义；网格类资产走独立算子族，不混用。
 - 每个算子必须带能力声明（capability），重放内核不支持时不得静默降级。
 

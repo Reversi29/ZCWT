@@ -17,9 +17,9 @@
     GET /api/assets/<id>/diff[?from=&to=]    语义 diff；from 缺省为上一个改动该资产的提交
     GET /api/assets/<id>/verify[?rev=HEAD]   校验：内容资产流式校验快照，配方资产重放配方
     GET /api/assets/<id>/content[?rev=HEAD]  流式下载快照内容（先整份校验，再逐块写出）；
-                                             ?inline=1 时按魔数识别 MIME（图片 / 音频 / 视频）以内联方式返回
+                                             ?inline=1 时按魔数识别 MIME（图片 / 音频 / 视频 / PDF）以内联方式返回
     GET /api/assets/<id>/preview[?rev=&max=] 预览：文本类内容返回前 max 字节文本（缺省 64 KiB，最多 1 MiB），
-                                             其余返回 preview 提示（image / audio / video / none）
+                                             其余返回 preview 提示（image / audio / video / pdf / none）
     GET /api/locks                           锁表（配置协调服务后读服务端；不可达时降级并带 error）
     GET /api/locks/<asset>                   单个资产的锁（未锁 404）
     GET /api/reviews[?status=…]              审阅表（同上）
@@ -82,7 +82,7 @@ from zcwt.core.users import USERS_FILE, USERS_ENV, UserStore, UserStoreError, lo
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
-API_VERSION = "0.3"
+API_VERSION = "0.4"
 DEFAULT_PORT = 8788
 WRITE_TOKEN_ENV = "ZCWT_WEB_WRITE_TOKEN"
 MAX_UPLOAD_BYTES = 64 << 20  # 内容上传请求体默认上限（64 MiB）
@@ -104,6 +104,7 @@ _INLINE_MIMES = frozenset(
         "audio/mp4",
         "video/mp4",
         "video/webm",
+        "application/pdf",
     }
 )
 _SVG_HEAD_RE = re.compile(rb"^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*<svg[\s>]", re.DOTALL)
@@ -178,11 +179,16 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .preview{border:1px solid var(--border);border-radius:6px;padding:10px;background:var(--bg);margin:10px 0}
 .preview img{display:block;max-width:100%;max-height:360px;margin:0 auto;border-radius:4px;background:repeating-conic-gradient(var(--border) 0% 25%,transparent 0% 50%) 50% / 16px 16px}
 .preview audio,.preview video{display:block;width:100%;max-width:560px;margin:0 auto}
+.preview iframe{display:block;width:100%;height:480px;border:1px solid var(--border);border-radius:4px;background:var(--panel)}
 .preview pre{max-height:300px;margin:0}
 .preview .caption{font-size:12px;color:var(--muted);margin-top:6px}
+.preview .caption a{color:var(--accent)}
 .model-svg{display:block;max-width:100%;height:auto;margin:0 auto}
 .model-svg .body{fill:rgba(47,111,235,.10);stroke:var(--accent);stroke-width:1.5}
 .model-svg .top{fill:rgba(47,111,235,.22);stroke:var(--accent);stroke-width:1.5}
+.model-svg .face-top{fill:rgba(47,111,235,.26);stroke:var(--accent);stroke-width:1.5}
+.model-svg .face-left{fill:rgba(47,111,235,.13);stroke:var(--accent);stroke-width:1.5}
+.model-svg .face-right{fill:rgba(47,111,235,.05);stroke:var(--accent);stroke-width:1.5}
 .model-svg .hidden{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
 .model-svg .dim{fill:none;stroke:var(--muted);stroke-width:1}
 .model-svg text{fill:var(--text);font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
@@ -521,7 +527,7 @@ function renderDetail(detail) {
   loadPreview(detail, pbox);
 }
 
-// ---- 预览：文本、图片 / 音频 / 视频（内联内容）、配方模型（圆柱 SVG） ----
+// ---- 预览：文本、图片 / 音频 / 视频 / PDF（内联内容）、配方模型（圆柱 / 长方体 SVG） ----
 
 function releasePreview() {
   if (previewUrl) {
@@ -544,9 +550,12 @@ async function fetchPreviewBlob(asset) {
 async function loadPreview(detail, box) {
   try {
     if (detail.kind === "recipe") {
-      const model = cylinderParams(detail.recipe);
-      if (model) { box.replaceChildren(renderCylinder(model)); return; }
-      box.replaceChildren(el("p", { class: "muted" }, "该配方暂无内嵌预览（目前只支持单圆柱：sketch.circle + feature.extrude）。"));
+      const model = modelFromRecipe(detail.recipe);
+      if (model) {
+        box.replaceChildren(model.shape === "box" ? renderBox(model) : renderCylinder(model));
+        return;
+      }
+      box.replaceChildren(el("p", { class: "muted" }, "该配方暂无内嵌预览（目前只支持单圆柱 / 长方体：sketch.circle 或 sketch.rectangle + feature.extrude）。"));
       return;
     }
     const p = await api(assetPath(detail.id, "preview"));
@@ -582,23 +591,67 @@ async function loadPreview(detail, box) {
       box.replaceChildren(media, el("div", { class: "caption" }, (blob.type || "application/octet-stream") + " · " + p.size + " 字节 · 类型 " + (p.type || "?")));
       return;
     }
+    if (p.preview === "pdf") {
+      // PDF 交给浏览器内置阅读器：Blob URL 放进 iframe（Blob 不带 CSP 头，sandbox 策略不影响阅读器）
+      const blob = await fetchPreviewBlob(detail.id);
+      if (currentAsset !== detail.id) return;
+      releasePreview();
+      previewUrl = URL.createObjectURL(blob);
+      const frame = el("iframe", { class: "pdf", src: previewUrl, title: detail.id + "（PDF 预览）" });
+      const open = el("a", { href: previewUrl, target: "_blank", rel: "noopener" }, "在新标签页打开");
+      box.replaceChildren(frame, el("div", { class: "caption" },
+        "application/pdf · " + p.size + " 字节 · 类型 " + (p.type || "?") + "；浏览器不能内嵌显示时可", open, "或下载后查看。"));
+      return;
+    }
     box.replaceChildren(el("p", { class: "muted" }, "暂无内嵌预览（" + (p.type || detail.kind) + "，" + p.size + " 字节）；可下载后查看。"));
   } catch (err) {
     box.replaceChildren(el("p", { class: "err" }, err.message || String(err)));
   }
 }
 
-function cylinderParams(recipe) {
-  // 只识别标准圆柱配方：两个节点 sketch.circle + feature.extrude，输出为拉伸节点
+function paramValue(recipe, value) {
+  // 参数字面量，或 "@name" 引用 recipe.parameters 里的具名参数（与内核解析规则一致）
+  if (typeof value === "string" && value.startsWith("@")) {
+    const name = value.slice(1);
+    const def = (recipe.parameters || []).find((p) => p && p.name === name);
+    return def ? Number(def.value) : NaN;
+  }
+  return Number(value);
+}
+
+function extrudePair(recipe, sketchOp) {
+  // 识别"单个草图 + feature.extrude"的两节点配方；输出必须是拉伸节点且输入是那张草图
   if (!recipe || !Array.isArray(recipe.nodes) || recipe.nodes.length !== 2) return null;
-  const circle = recipe.nodes.find((n) => n && n.op === "sketch.circle");
+  const sketch = recipe.nodes.find((n) => n && n.op === sketchOp);
   const extrude = recipe.nodes.find((n) => n && n.op === "feature.extrude");
-  if (!circle || !extrude || recipe.output !== extrude.id) return null;
-  if (!Array.isArray(extrude.inputs) || !extrude.inputs.includes(circle.id)) return null;
-  const r = Number(circle.params && circle.params.radius);
-  const h = Number(extrude.params && extrude.params.depth);
-  if (!Number.isFinite(r) || !Number.isFinite(h) || r <= 0 || h <= 0) return null;
-  return { r, h, units: (recipe.asset && recipe.asset.units) || "" };
+  if (!sketch || !extrude || recipe.output !== extrude.id) return null;
+  if (!Array.isArray(extrude.inputs) || !extrude.inputs.includes(sketch.id)) return null;
+  const depth = paramValue(recipe, extrude.params && extrude.params.depth);
+  if (!Number.isFinite(depth) || depth <= 0) return null;
+  return { recipe, sketch, depth, units: (recipe.asset && recipe.asset.units) || "" };
+}
+
+function cylinderParams(recipe) {
+  // 标准圆柱配方：sketch.circle(radius) + feature.extrude(depth)
+  const pair = extrudePair(recipe, "sketch.circle");
+  if (!pair) return null;
+  const r = paramValue(pair.recipe, pair.sketch.params && pair.sketch.params.radius);
+  if (!Number.isFinite(r) || r <= 0) return null;
+  return { shape: "cylinder", r, h: pair.depth, units: pair.units };
+}
+
+function boxParams(recipe) {
+  // 标准长方体配方：sketch.rectangle(width, height) + feature.extrude(depth)
+  const pair = extrudePair(recipe, "sketch.rectangle");
+  if (!pair) return null;
+  const w = paramValue(pair.recipe, pair.sketch.params && pair.sketch.params.width);
+  const h = paramValue(pair.recipe, pair.sketch.params && pair.sketch.params.height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  return { shape: "box", w, h, d: pair.depth, units: pair.units };
+}
+
+function modelFromRecipe(recipe) {
+  return cylinderParams(recipe) || boxParams(recipe);
 }
 
 function svgEl(tag, attrs, ...children) {
@@ -660,6 +713,55 @@ function renderCylinder(model) {
   svg.append(svgEl("text", { x: f(cx + rx / 2), y: f(cyTop - ry - 7), "text-anchor": "middle" }, "r = " + f(r) + unit));
   return el("div", { class: "preview-model" }, svg,
     el("div", { class: "caption" }, "配方模型预览（圆柱）：r = " + f(r) + "，h = " + f(h) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图"));
+}
+
+function renderBox(model) {
+  // 等轴测投影：底面矩形 x∈[0,w]、y∈[0,h]，沿 z 拉伸 d；相机在 (+x, +y, +z) 方向，
+  // 可见顶面、左面（y = h）与右面（x = w），被遮挡的三条底边（从原点出发）用虚线。
+  // 屏幕坐标（未缩放）：X = (x - y)·cos30，Y = (x + y)·sin30 - z；先算世界坐标再整体缩放到像素，文字保持 12px。
+  const { w, h, d, units } = model;
+  const c = Math.cos(Math.PI / 6), s = Math.sin(Math.PI / 6);
+  const P = (x, y, z) => [(x - y) * c, (x + y) * s - z];
+  const v000 = P(0, 0, 0), v100 = P(w, 0, 0), v010 = P(0, h, 0), v110 = P(w, h, 0);
+  const v001 = P(0, 0, d), v101 = P(w, 0, d), v011 = P(0, h, d), v111 = P(w, h, d);
+  const padL = 56, padR = 64, padT = 26, padB = 40;  // 像素：给尺寸标注留位置
+  const w0 = (w + h) * c, h0 = d + (w + h) * s;
+  const k = Math.min(340 / (w0 + padL + padR), 300 / (h0 + padT + padB));  // 世界单位 → 像素
+  const width = Math.round(w0 * k + padL + padR);
+  const height = Math.round(h0 * k + padT + padB);
+  const X0 = padL + h * c * k;  // 世界 (0,0,*) 的屏幕 x（最左点是 (0,h,*)）
+  const Y0 = padT + d * k;      // 世界 (0,0,d) 的屏幕 y（最高点是顶面后角）
+  const S = (p) => [X0 + p[0] * k, Y0 + p[1] * k];
+  const f = (v) => String(Math.round(v * 10) / 10);
+  const pt = (p) => f(S(p)[0]) + " " + f(S(p)[1]);
+  const poly = (...pts) => "M " + pts.map(pt).join(" L ") + " Z";
+  const mid = (a, b) => [(S(a)[0] + S(b)[0]) / 2, (S(a)[1] + S(b)[1]) / 2];
+  const unit = units ? " " + units : "";
+  const svg = svgEl("svg", {
+    class: "model-svg",
+    viewBox: "0 0 " + width + " " + height,
+    width,
+    height,
+    role: "img",
+    "aria-label": "长方体预览 w=" + f(w) + " h=" + f(h) + " d=" + f(d),
+  });
+  svg.append(svgEl("title", {}, "长方体 w=" + f(w) + unit + " h=" + f(h) + unit + " d=" + f(d) + unit));
+  // 被遮挡的三条底边
+  svg.append(svgEl("path", {
+    class: "hidden",
+    d: "M " + pt(v000) + " L " + pt(v100) + " M " + pt(v000) + " L " + pt(v010) + " M " + pt(v000) + " L " + pt(v001),
+  }));
+  // 三个可见面：左面（y = h）、右面（x = w）、顶面（z = d）
+  svg.append(svgEl("path", { class: "face-left", d: poly(v010, v110, v111, v011) }));
+  svg.append(svgEl("path", { class: "face-right", d: poly(v100, v110, v111, v101) }));
+  svg.append(svgEl("path", { class: "face-top", d: poly(v001, v101, v111, v011) }));
+  // 尺寸标注：w 沿左面底边（向外侧左下方），h 沿右面底边（向右下方），d 在正面竖边右侧
+  const mw = mid(v010, v110), mh = mid(v100, v110), md = mid(v110, v111);
+  svg.append(svgEl("text", { x: f(mw[0] - 8), y: f(mw[1] + 18), "text-anchor": "end" }, "w = " + f(w) + unit));
+  svg.append(svgEl("text", { x: f(mh[0] + 8), y: f(mh[1] + 18), "text-anchor": "start" }, "h = " + f(h) + unit));
+  svg.append(svgEl("text", { x: f(md[0] + 10), y: f(md[1] + 4), "text-anchor": "start", "dominant-baseline": "middle" }, "d = " + f(d) + unit));
+  return el("div", { class: "preview-model" }, svg,
+    el("div", { class: "caption" }, "配方模型预览（长方体）：w = " + f(w) + "，h = " + f(h) + "，d = " + f(d) + (units ? "（" + units + "）" : "") + "；由 IR 参数直接绘制的等轴测示意图"));
 }
 
 async function runLog(detail, out) {
@@ -1005,9 +1107,11 @@ def _load_users(root: Path, users: str | Path | UserStore | None) -> UserStore |
 
 
 def _sniff_mime(head: bytes) -> str | None:
-    """按魔数识别常见图片 / 音频 / 视频格式（只看开头字节）；识别不了返回 None。"""
+    """按魔数识别常见图片 / 音频 / 视频 / PDF 格式（只看开头字节）；识别不了返回 None。"""
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
     if head.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if head.startswith((b"GIF87a", b"GIF89a")):
@@ -1035,7 +1139,10 @@ def _sniff_mime(head: bytes) -> str | None:
 
 
 def _preview_mode(repo: Repo, kind: str, type_id: str | None) -> str:
-    """预览方式：text（文本类内容）/ image / audio / video / none。"""
+    """按资产类型给出的预览方式：text（文本类内容）/ image / audio / video / none。
+
+    PDF 不依赖资产类型（类型注册表里没有 pdf 类型），由调用方按魔数补充识别（见 _preview）。
+    """
     if kind != "content" or not type_id:
         return "none"
     try:
@@ -1803,6 +1910,19 @@ class _WebHandler(BaseHTTPRequestHandler):
             return
         type_id = (meta or {}).get("type") if kind == "content" else None
         mode = _preview_mode(repo, kind, type_id)
+        oid = (pointer.get("oid") or "").removeprefix("sha256:")
+        if mode == "none" and kind == "content":
+            # 类型没有内建预览（binary / asset 等）时按魔数兜底：%PDF- → pdf；其余保持 none
+            try:
+                head, _total = repo.cas.read_prefix(oid, 1024)
+            except FileNotFoundError as exc:
+                self._error(404, "blob_not_found", str(exc), head_only=head_only)
+                return
+            except CorruptBlobError as exc:
+                self._error(500, "corrupt_blob", str(exc), head_only=head_only)
+                return
+            if _sniff_mime(head) == "application/pdf":
+                mode = "pdf"
         payload: dict[str, Any] = {
             "asset": asset,
             "rev": rev,
@@ -1815,7 +1935,6 @@ class _WebHandler(BaseHTTPRequestHandler):
             "truncated": False,
         }
         if mode == "text":
-            oid = (pointer.get("oid") or "").removeprefix("sha256:")
             try:
                 data, total = repo.cas.read_prefix(oid, limit)
             except FileNotFoundError as exc:

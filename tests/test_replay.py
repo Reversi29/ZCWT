@@ -8,7 +8,7 @@ import json
 import pytest
 
 from zcwt.core.replay import rebuild_hash, replay
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, cylinder_ir
+from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, box_ir, cylinder_ir
 from zcwt.ir.validate import ValidationError
 
 
@@ -90,3 +90,44 @@ def test_driver_extract_and_diff(workdir):
     assert doc == cylinder_ir(10, 20)
     diff = driver.diff(doc, cylinder_ir(12, 20))
     assert diff["summary"]["total"] == 1
+
+
+def test_replay_box_ok():
+    """矩形草图 + 拉伸：演示内核同样支持（长方体）。"""
+    doc = box_ir(40, 24, 16)
+    assert [n["op"] for n in doc["nodes"]] == ["sketch.rectangle", "feature.extrude"]
+    result = replay(doc, CylinderKernel())
+    assert result.ok and result.degraded == () and result.unresolved == ()
+    solid = json.loads(result.snapshot)
+    assert solid == {
+        "shape": "box",
+        "width": 40.0,
+        "height": 24.0,
+        "depth": 16.0,
+        "volume": 15360.0,
+        "surface_area": 3968.0,
+        "bbox": [40.0, 24.0, 16.0],
+    }
+    assert CylinderKernel().supports("sketch.rectangle") and CylinderKernel().supports("sketch.circle")
+
+
+def test_replay_box_parameters_and_errors():
+    doc = box_ir(10, 20, 30)
+    doc["parameters"] = [{"name": "W", "value": 10}, {"name": "D", "value": 30}]
+    doc["nodes"][0]["params"]["width"] = "@W"
+    doc["nodes"][1]["params"]["depth"] = "@D"
+    solid = json.loads(replay(doc, CylinderKernel()).snapshot)
+    assert (solid["width"], solid["height"], solid["depth"]) == (10.0, 20.0, 30.0)
+
+    # 非正尺寸：草图与拉伸都拒绝
+    with pytest.raises(ValueError, match="width 不合法"):
+        replay(box_ir(0, 20, 30), CylinderKernel())
+    with pytest.raises(ValueError, match="height 不合法"):
+        replay(box_ir(10, -1, 30), CylinderKernel())
+    with pytest.raises(ValueError, match="depth 不合法"):
+        replay(box_ir(10, 20, 0), CylinderKernel())
+    # 拉伸的输入不是圆形 / 矩形（缺输入）同样拒绝
+    doc = box_ir(10, 20, 30)
+    doc["nodes"][1]["inputs"] = []
+    with pytest.raises(ValueError, match="需要恰好一个圆形或矩形输入"):
+        replay(doc, CylinderKernel())

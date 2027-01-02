@@ -7,6 +7,9 @@
 
 提取为通用配方 IR：sketch.circle(radius) + feature.extrude(depth)，
 重放内核把配方执行为确定性的圆柱结果 JSON。
+
+演示内核还支持矩形拉伸（长方体）：sketch.rectangle(width, height) + feature.extrude(depth)，
+对应 box_ir() 构造的配方，结果为 {"shape": "box", width, height, depth, ...}。
 """
 
 from __future__ import annotations
@@ -63,11 +66,36 @@ def cylinder_ir(radius: float, height: float, asset_id: str = "cyl-001") -> dict
     }
 
 
+def box_ir(width: float, height: float, depth: float, asset_id: str = "box-001") -> dict[str, Any]:
+    """构造一个长方体的配方 IR：矩形草图（宽 width、高 height）+ 沿 +Z 拉伸 depth。"""
+    return {
+        "irVersion": "0.1",
+        "asset": {"id": asset_id, "name": "长方体", "units": "mm"},
+        "nodes": [
+            {
+                "id": "n1",
+                "op": "sketch.rectangle",
+                "inputs": [],
+                "params": {"center": [0, 0], "width": width, "height": height},
+                "meta": {"label": "底矩形"},
+            },
+            {
+                "id": "n2",
+                "op": "feature.extrude",
+                "inputs": ["n1"],
+                "params": {"depth": depth, "direction": "+Z"},
+                "meta": {"label": "拉伸"},
+            },
+        ],
+        "output": "n2",
+    }
+
+
 class CylinderKernel:
-    """纯 Python 演示内核：只支持 sketch.circle 与 feature.extrude。"""
+    """纯 Python 演示内核：支持 sketch.circle / sketch.rectangle 与 feature.extrude（圆柱、长方体）。"""
 
     name = "zcwt.kernel.cylinder"
-    _OPS = frozenset({"sketch.circle", "feature.extrude"})
+    _OPS = frozenset({"sketch.circle", "sketch.rectangle", "feature.extrude"})
 
     def supports(self, op: str) -> bool:
         return op in self._OPS
@@ -86,18 +114,30 @@ class CylinderKernel:
                 if not isinstance(radius, (int, float)) or radius <= 0:
                     raise ValueError(f"节点 {node['id']} 的 radius 不合法：{radius!r}")
                 shapes[node["id"]] = {"shape": "circle", "radius": float(radius)}
+            elif op == "sketch.rectangle":
+                width = self._resolve(p.get("width"), params)
+                height = self._resolve(p.get("height"), params)
+                for label, value in (("width", width), ("height", height)):
+                    if not isinstance(value, (int, float)) or value <= 0:
+                        raise ValueError(f"节点 {node['id']} 的 {label} 不合法：{value!r}")
+                shapes[node["id"]] = {"shape": "rectangle", "width": float(width), "height": float(height)}
             else:  # feature.extrude
                 src = node.get("inputs", [])
-                if len(src) != 1 or shapes.get(src[0], {}).get("shape") != "circle":
-                    raise ValueError(f"节点 {node['id']} 需要恰好一个圆形输入")
+                base = shapes.get(src[0], {}) if len(src) == 1 else {}
+                if base.get("shape") not in ("circle", "rectangle"):
+                    raise ValueError(f"节点 {node['id']} 需要恰好一个圆形或矩形输入")
                 depth = self._resolve(p.get("depth"), params)
                 if not isinstance(depth, (int, float)) or depth <= 0:
                     raise ValueError(f"节点 {node['id']} 的 depth 不合法：{depth!r}")
-                shapes[node["id"]] = {
-                    "shape": "cylinder",
-                    "radius": shapes[src[0]]["radius"],
-                    "height": float(depth),
-                }
+                if base["shape"] == "circle":
+                    shapes[node["id"]] = {"shape": "cylinder", "radius": base["radius"], "height": float(depth)}
+                else:
+                    shapes[node["id"]] = {
+                        "shape": "box",
+                        "width": base["width"],
+                        "height": base["height"],
+                        "depth": float(depth),
+                    }
 
         output = doc.get("output")
         out_ids = [output] if isinstance(output, str) else list(output or [])
@@ -126,6 +166,20 @@ def _solid(spec: dict[str, Any]) -> dict[str, Any]:
     if spec["shape"] == "circle":
         r = spec["radius"]
         return {"shape": "circle", "radius": round(r, 6), "area": round(math.pi * r * r, 6)}
+    if spec["shape"] == "rectangle":
+        w, h = spec["width"], spec["height"]
+        return {"shape": "rectangle", "width": round(w, 6), "height": round(h, 6), "area": round(w * h, 6)}
+    if spec["shape"] == "box":
+        w, h, d = spec["width"], spec["height"], spec["depth"]
+        return {
+            "shape": "box",
+            "width": round(w, 6),
+            "height": round(h, 6),
+            "depth": round(d, 6),
+            "volume": round(w * h * d, 6),
+            "surface_area": round(2 * (w * h + w * d + h * d), 6),
+            "bbox": [round(w, 6), round(h, 6), round(d, 6)],
+        }
     r, h = spec["radius"], spec["height"]
     return {
         "shape": "cylinder",

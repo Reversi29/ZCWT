@@ -1,7 +1,7 @@
 # 仓库服务（M8 雏形）
 
 把本地仓库以 **HTTP JSON API + 内嵌单页网页** 提供出来，在浏览器或脚本里查看与修改：
-资产列表与详情、提交历史、语义 diff、校验结果、快照下载与内嵌预览（文本、图片、音频、视频、圆柱配方示意图），锁表与审阅表，以及
+资产列表与详情、提交历史、语义 diff、校验结果、快照下载与内嵌预览（文本、图片、音频、视频、PDF、圆柱 / 长方体配方示意图），锁表与审阅表，以及
 加锁 / 解锁、发起审阅、评论、结论、提交内容、提交配方、合并到 HEAD。
 
 - 实现：`src/zcwt/core/web.py`（`RepoWebServer`），基于标准库 `ThreadingHTTPServer`，无第三方依赖；
@@ -9,7 +9,7 @@
 - 读接口只接受 `GET` / `HEAD`，写接口接受 `POST` / `PUT` / `DELETE`；写接口都走仓库 RBAC（见第 4 节）。
 - 鉴权支持两种凭证，可同时配置：**每用户登录令牌**（令牌与操作者绑定，见 1.2）与**共享令牌**（`--token` / `--write-token`，见 1.1）。
 - 默认只监听 `127.0.0.1:8788`；对外提供服务时请放在 TLS 反向代理之后。
-- 接口版本 `API_VERSION = "0.3"`（`/api/repo` 的 `version` 字段；0.3 新增 `/api/assets/<id>/preview` 与 `/content?inline=1`）。
+- 接口版本 `API_VERSION = "0.4"`（`/api/repo` 的 `version` 字段；0.3 新增 `/api/assets/<id>/preview` 与 `/content?inline=1`；0.4 起 `/preview` 增加 `pdf` 模式，`/content?inline=1` 识别 `application/pdf`）。
 
 ## 1. 启动
 
@@ -96,7 +96,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 | GET | `/api/assets/<id>/diff[?from=&to=]` | 语义 diff；`from` 缺省为上一个改动该资产的提交 |
 | GET | `/api/assets/<id>/verify[?rev=HEAD]` | 校验：内容资产流式校验快照，配方资产重放配方 |
 | GET | `/api/assets/<id>/content[?rev=HEAD][&inline=1]` | 流式下载快照内容（先整份校验，再逐块写出）；`inline=1` 时按魔数识别出的图片 / 音频 / 视频以内联方式返回 |
-| GET | `/api/assets/<id>/preview[?rev=HEAD&max=65536]` | 预览：文本类内容返回前 `max` 字节文本，其余返回 `preview` 提示（`image` / `audio` / `video` / `none`） |
+| GET | `/api/assets/<id>/preview[?rev=HEAD&max=65536]` | 预览：文本类内容返回前 `max` 字节文本，其余返回 `preview` 提示（`image` / `audio` / `video` / `pdf` / `none`） |
 | GET | `/api/locks` | 锁表（`source: local \| remote`） |
 | GET | `/api/locks/<asset>` | 单个资产的锁（`source`、`lock`；未锁 404 `lock_not_found`） |
 | GET | `/api/reviews[?status=open\|approved\|rejected]` | 审阅表（`source: local \| remote`） |
@@ -175,7 +175,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   | 422 | `invalid_type` | 未知的类型 id |
   | 422 | `kernel_error` | 配方无法确定重放内核 |
   | 422 | `replay_error` | 配方重放未完成（unresolved 节点） |
-  | 500 | `corrupt_blob` | 快照块缺失 / 损坏、大小或摘要不符（下载、校验、文本预览） |
+  | 500 | `corrupt_blob` | 快照块缺失 / 损坏、大小或摘要不符（下载、校验、文本预览、PDF 魔数识别） |
   | 500 | `io_error` | 内容下载写临时文件失败 |
   | 500 | `repo_error` | 其他仓库读写失败 |
   | 500 | `internal_error` | 未预期的异常 |
@@ -216,7 +216,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 ```json
 {
-  "service": "zcwt-web", "version": "0.3",
+  "service": "zcwt-web", "version": "0.4",
   "repo": "repo", "branch": "develop", "head": "<commit sha 或 null>",
   "assets": 3, "coord": null,
   "auth_required": false, "token_required": false, "write_token_required": false,
@@ -291,9 +291,11 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   | SVG（可带 XML 声明与注释的 `<svg`） | `image/svg+xml` |
   | Ogg / FLAC / MP3（`ID3` 或 `0xFFEx` 帧头）/ WAV / M4A | `audio/ogg` `audio/flac` `audio/mpeg` `audio/wav` `audio/mp4` |
   | MP4（`ftyp` 且不是 M4A / M4B / M4P）/ WebM | `video/mp4` `video/webm` |
+  | PDF（文件头 `%PDF-`） | `application/pdf` |
 
   识别为以上之一时：`Content-Type` 为对应 MIME，`Content-Disposition: inline; filename="<id>"`，并加
   `Content-Security-Policy: sandbox; default-src 'none'`（直接打开 SVG 时禁止脚本与外部加载）；`nosniff` 与 `X-ZCWT-Oid` 照旧。
+  PDF 也带这条 sandbox 策略：部分浏览器直接打开这类 PDF 时可能改为下载而不是内嵌阅读，网页预览不受影响（走 `Blob` URL，不带 CSP 头）。
   其余（文本、二进制、配方、无法识别的格式，以及非 1 的 `inline` 值）仍是 `application/octet-stream` + `attachment`，不带 CSP 头。
   内容本身先整份校验再发出，所以即使是内联请求，损坏的快照也不会流出任何字节。
 - 流式写出：每 64 KiB 一块写到连接，客户端断开即停止；`HEAD` 只返回响应头（含 `Content-Length`）。
@@ -308,11 +310,14 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 ```
 
 - `preview`：`text`（类型生效 facets 含 `text` 或 `dataset` 的内容资产）/ `image` / `audio` / `video`（`type` 分别为 `image` / `audio` / `video` 的内容资产）/
-  `none`（其余内容资产与全部配方资产）。
+  `pdf`（按魔数兜底识别出的 PDF）/ `none`（其余内容资产与全部配方资产）。
+- PDF 识别不看声明类型：类型注册表里没有 `pdf` 类型，所以声明为 `binary` / `asset` 等（类型本身没有内建预览）的内容资产，
+  会用 `CasStore.read_prefix` 取前 1024 字节按魔数判断，文件头是 `%PDF-` 时 `preview` 为 `pdf`（同样整份校验，清单缺失 404、损坏 500）。
+  声明为 `text` / `image` / `audio` / `video` 的资产仍按类型给出的模式预览，不做魔数覆盖。
 - 只有 `preview: "text"` 时 `text` 为字符串（其余为 `null`），按**字节**取前 `max` 字节后用 UTF-8 解码（`errors="replace"`，截在半个字符上会出现 `\ufffd`）；
   `truncated = 是否还有更多字节`；`size` 为内容总字节数。`max` 缺省 65536，允许 1..1048576（1 MiB），非整数或越界 → 400 `invalid_request`。
   读取用 `CasStore.read_prefix`：逐块校验块哈希、边读边算整体 sha256，**整份校验通过才返回**（所以大文件的文本预览仍会读完整个快照）。
-- 非文本预览（`image` / `audio` / `video`）不返回内容字节，网页再请求 `/content?inline=1`；`text` 与 `truncated` 此时恒为 `null` / `false`。
+- 非文本预览（`image` / `audio` / `video` / `pdf`）不返回内容字节，网页再请求 `/content?inline=1`；`text` 与 `truncated` 此时恒为 `null` / `false`。
 - 配方资产：`kind: "recipe"`、`type: null`、`preview: "none"`，`size` 取指针里的 `size`（IR 字节数）；内容预览由网页根据配方自行绘制（见第 3 节）。
 - 快照清单缺失 → 404 `blob_not_found`；块缺失 / 损坏 → 500 `corrupt_blob`。
 
@@ -390,14 +395,18 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   - **预览区**（详情里元数据下方，选中资产时自动加载，切换资产即释放旧的 `Blob` URL）：
     - 文本类内容（`preview: "text"`）：调 `/api/assets/<id>/preview`，用 `<pre>` 显示前 64 KiB 文本；被截断时标注「只显示前 N 字节（共 M 字节）；完整内容请下载」，否则标注字节数与类型；空内容显示「（空内容）」；
     - 图片 / 音频 / 视频（`preview: "image" | "audio" | "video"`）：调 `/api/assets/<id>/content?inline=1` 取 `Blob`，`URL.createObjectURL` 后放进 `<img>` / `<audio controls>` / `<video controls>`（`preload="metadata"`），下方标注服务端识别出的 MIME、字节数与资产类型；浏览器无法解码时显示提示（含识别出的 MIME），仍可下载后查看；
-    - 配方资产：网页识别标准单圆柱配方（两个节点 `sketch.circle` + `feature.extrude`，输出为拉伸节点且拉伸输入是圆）时，用 IR 里的 `radius` / `depth` 直接绘制**等轴测 SVG 示意图**（柱身、顶面、隐藏的底面后半弧、高度与半径尺寸标注，文字固定 12px）；其他配方显示「该配方暂无内嵌预览」；
+    - PDF（`preview: "pdf"`）：同样取 `Blob` 后 `URL.createObjectURL`，放进 `<iframe>`（高 480px，交给浏览器内置阅读器；`Blob` 不带 CSP 头，不受内联响应的 sandbox 策略影响），下方标注 `application/pdf`、字节数、资产类型，并附「在新标签页打开」链接（同一 `Blob` URL）与「或下载后查看」提示；
+    - 配方资产：网页识别两种「单草图 + `feature.extrude`」的两节点配方（输出为拉伸节点且拉伸输入是那张草图，参数可以是字面量或 `@name` 引用 `recipe.parameters` 里的具名参数）：
+      - **圆柱**（`sketch.circle(radius)` + `feature.extrude(depth)`）：用 IR 里的 `radius` / `depth` 绘制**等轴测 SVG 示意图**（柱身、顶面、隐藏的底面后半弧、高度与半径尺寸标注）；
+      - **长方体**（`sketch.rectangle(width, height)` + `feature.extrude(depth)`）：按等轴测投影（相机在 `+x, +y, +z` 方向）绘制顶面、左面（`y = height`）、右面（`x = width`）三个可见面（不同深浅的填充），被遮挡的三条底边用虚线，并标注 `w` / `h` / `d`；
+      - 文字固定 12px（先按模型尺寸算世界坐标再整体缩放到像素）；其他配方显示「该配方暂无内嵌预览」；
     - 其余内容资产（`preview: "none"`，如 `binary`、`asset`）显示「暂无内嵌预览（类型，N 字节）；可下载后查看。」；
   - 写操作区：「加锁 / 解锁」（原因可选）、「发起审阅」（from / to / 标题）、「合并到当前 HEAD」（theirs / 审阅 id / 合并说明）、「在左侧提交新版本」（把 id 与方式带到左侧提交面板）；
   - 输出区显示成功信息或服务端错误；合并冲突时额外显示 `conflicts` 的 JSON；
   - 审阅详情面板：状态、资产、范围、发起人、标题、结论、评论列表；`open` 时显示「评论内容」+「发表评论」、「结论说明」+「批准」/「驳回」；
 - 每用户登录模式下读写请求都只带 `Authorization: Bearer <个人令牌>`；共享令牌模式下写请求带 `<写入令牌，没有则读取令牌>` 与 `X-ZCWT-Actor: <操作者>`（操作者为空则不带），读请求带 `<读取令牌，没有则写入令牌>`；
 - 所有数据都来自 `/api/*`，页面里不嵌仓库数据；节点用 `textContent` 构造，不拼 HTML。
-- 下载与图片 / 音频 / 视频预览都经 `fetch` 取回 `Blob` 再使用，大文件会整份进入浏览器内存（脚本直接访问 `/content` 或 `/content?inline=1` 则没有这个限制）；文本预览只取前 `max` 字节。
+- 下载与图片 / 音频 / 视频 / PDF 预览都经 `fetch` 取回 `Blob` 再使用，大文件会整份进入浏览器内存（脚本直接访问 `/content` 或 `/content?inline=1` 则没有这个限制）；文本预览只取前 `max` 字节。
 - 提交内容时文件以原始请求体上传（`POST /api/assets/<id>/content`），受 `--max-upload` 限制；提交配方为 JSON 文本。
 
 ## 4. 操作者与 RBAC
@@ -438,8 +447,9 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 - 语义 diff 与类型提取仍会把快照整份读入内存（与 CLI 一致）。
 - 配方资产校验与提交会真实重放（FreeCAD 配方需要 `freecadcmd`）；网页不能选择内核，按配方线索自动选。
 - 合并接口按当前 HEAD 合并 `theirs`，不创建分支，也不推送到远端；需要远端同步请继续用 CLI `push / pull`。
-- 预览只覆盖：文本类内容的前 64 KiB（`max` 最多 1 MiB）、浏览器原生能解码的图片 / 音频 / 视频（整份进浏览器内存，无转码、无缩略图、无 Range 拖动）、标准单圆柱配方的 SVG 示意图；
-  其他三维模型、PDF、Office 文档、数据集表格没有内嵌预览；文本预览仍会整份读取并校验快照（`read_prefix` 校验整份）。
+- 预览只覆盖：文本类内容的前 64 KiB（`max` 最多 1 MiB）、浏览器原生能解码的图片 / 音频 / 视频、PDF（交给浏览器内置阅读器，整份进浏览器内存，无转码、无缩略图、无 Range 拖动）、
+  标准单圆柱 / 单长方体配方的 SVG 示意图（按 IR 参数直接绘制的示意图，不是真实的 B-rep 渲染；只认两节点配方，不支持圆角、抽壳、布尔、阵列、多草图等）；
+  其他三维模型（`feature.revolve` / `sweep` / `loft`、多特征配方等）、Office 文档、数据集表格没有内嵌预览；文本预览仍会整份读取并校验快照（`read_prefix` 校验整份）。
 - 内联返回的 SVG 带 `Content-Security-Policy: sandbox; default-src 'none'`，直接打开时脚本与外部资源被禁止；网页里用 `<img>` 加载，不执行其中脚本。
 
 ## 7. 测试与演示
@@ -448,10 +458,11 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 - `tests/test_stream.py`：流式校验（`put_stream` / `verify_blob` / `get_to_file` / `read_prefix`：整份与部分读取、取前 N 字节仍整份校验、清单或块缺失）。
 - `tests/test_web.py`：网页与路由、仓库概况、类型注册表、列表与详情、日志、diff（配方 / 内容 / 基线缺失）、
   校验（内容篡改、内核与驱动失败）、内容下载（多块往返、HEAD、损坏、清单缺失）、
-  预览（`_sniff_mime` 魔数识别与误判、`/content?inline=1` 的 MIME / `inline` 处置 / CSP / 非媒体仍附件 / `inline=0`、`/preview` 文本全文与按字节截断 / 替换字符 / `max` 越界 / 大文本默认 64 KiB / `rev` 与缺失资产、
-  `preview` 模式 `text / image / audio / video / none`、配方 `size`、清单缺失 404 与块篡改 500、`Allow` 与 `HEAD` 与鉴权）、
+  预览（`_sniff_mime` 魔数识别与误判（含 `%PDF-`）、`/content?inline=1` 的 MIME / `inline` 处置 / CSP / 非媒体仍附件 / `inline=0`、`/preview` 文本全文与按字节截断 / 替换字符 / `max` 越界 / 大文本默认 64 KiB / `rev` 与缺失资产、
+  `preview` 模式 `text / image / audio / video / pdf / none`、PDF 按魔数兜底与类型优先、长方体配方提交与预览、配方 `size`、清单缺失 404 与块篡改 500、`Allow` 与 `HEAD` 与鉴权）、
   锁与审阅（本地、协调服务、不可达降级、写操作 502）、共享令牌与写令牌鉴权、每用户登录（`/api/auth`、`/api/me`、绑定操作者、
   `actor_mismatch`、RBAC 越权、提交作者、审阅人、与共享令牌并存、热重载、自动启用 / 显式路径 / 启动失败）、
   方法约束（405 + `Allow`）、写接口（加锁 / 解锁 / 单条查询、RBAC、审阅流程、提交内容 / 配方、合并各策略与冲突、操作者头、上传上限）、空仓库、CLI `serve`（含 `--users`）。
-- `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口（含 PNG 图片的 `/preview` 与 `/content?inline=1` 内联 MIME、文本预览与截断）与写接口
+- `tests/test_replay.py`：圆柱与长方体（`sketch.rectangle` + `feature.extrude`，`box_ir`）的重放、参数 `@name` 解析与非正尺寸报错。
+- `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口（含 PNG 图片与 PDF 的 `/preview` 与 `/content?inline=1` 内联 MIME、长方体配方的 `/preview`、文本预览与截断）与写接口
   （`/api/me` 各角色、共享只读令牌不能写、个人令牌加锁、冒充他人 403、viewer 越权 403、提交内容 / 配方、发起审阅 → 自批被拒 → 评论 → 批准、三路合并、解锁）并打印结果。

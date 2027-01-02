@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from zcwt.core.repo import Repo  # noqa: E402
 from zcwt.core.users import UserStore  # noqa: E402
 from zcwt.core.web import RepoWebServer  # noqa: E402
-from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, cylinder_ir  # noqa: E402
+from zcwt.drivers.cylinder import CylinderDriver, CylinderKernel, box_ir, cylinder_ir  # noqa: E402
 
 READ_TOKEN = "read"  # 共享只读令牌（给只读脚本用）
 WRITE_TOKEN = "write"  # 共享写令牌（兼容旧方式）
@@ -87,6 +87,30 @@ def _png(width: int, height: int) -> bytes:
     )
 
 
+def _pdf(text: str) -> bytes:
+    """纯 Python 生成单页 PDF（Helvetica 18pt 一行文字；演示 PDF 内嵌预览用，不依赖 PDF 库）。"""
+    stream = f"BT /F1 18 Tf 72 720 Td ({text}) Tj ET\n".encode("latin-1", "replace")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 842]"
+        b" /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"endstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
 def _head(server, path: str, token: str | None = None) -> tuple[int, dict[str, str]]:
     """HEAD 请求：返回 (状态码, 响应头小写字典)。"""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -126,6 +150,8 @@ def main() -> None:
         repo.commit_asset("cyl-001", driver.extract(str(native)), kernel, "feat: 半径 10 → 12")
         repo.commit_content("paper-001", "# 标题\n\n正文。\n".encode("utf-8"), "text", "feat: 论文初稿")
         repo.commit_content("img-001", _png(8, 8), "image", "feat: 示意图")
+        repo.commit_content("pdf-001", _pdf("ZCWT PDF preview"), "binary", "feat: 说明书")
+        repo.commit_asset("box-001", box_ir(40, 24, 16, asset_id="box-001"), kernel, "feat: 长方体 w=40 h=24 d=16")
 
         # 在 topic 分支上改论文并新增一个资产，在 master 上改同一篇论文的另一处，稍后经 API 三路合并
         _git(repo.root, "checkout", "-b", "topic")
@@ -180,8 +206,17 @@ def main() -> None:
                   f"text={preview['text']}")
             status, preview = _get(server.url + "/api/assets/cyl-001/preview", token=READ_TOKEN)
             print(f"预览 cyl-001：kind={preview['kind']}  preview={preview['preview']}  size={preview['size']}")
+            status, preview = _get(server.url + "/api/assets/pdf-001/preview", token=READ_TOKEN)
+            print(f"预览 pdf-001：preview={preview['preview']}  type={preview['type']}  size={preview['size']}  "
+                  f"text={preview['text']}")
+            status, preview = _get(server.url + "/api/assets/box-001/preview", token=READ_TOKEN)
+            print(f"预览 box-001：kind={preview['kind']}  preview={preview['preview']}  size={preview['size']}"
+                  "（长方体模型由网页按配方绘制）")
             status, headers = _head(server, "/api/assets/img-001/content?inline=1", token=READ_TOKEN)
             print(f"内联 img-001：HTTP {status}  Content-Type={headers.get('content-type')}  "
+                  f"Disposition={headers.get('content-disposition')}  CSP={headers.get('content-security-policy')}")
+            status, headers = _head(server, "/api/assets/pdf-001/content?inline=1", token=READ_TOKEN)
+            print(f"内联 pdf-001：HTTP {status}  Content-Type={headers.get('content-type')}  "
                   f"Disposition={headers.get('content-disposition')}  CSP={headers.get('content-security-policy')}")
             status, headers = _head(server, "/api/assets/paper-001/content?inline=1", token=READ_TOKEN)
             print(f"内联 paper-001：HTTP {status}  Content-Type={headers.get('content-type')}  "
