@@ -135,6 +135,9 @@ def test_page_served(web):
     assert 'assetPath(detail.id, "preview")' in html and "inline=1" in html and "renderCylinder" in html
     assert "renderBox" in html and "modelFromRecipe" in html and "paramValue" in html
     assert 'p.preview === "pdf"' in html and 'el("iframe"' in html
+    # 资产列表：搜索框、kind 过滤、分页按钮
+    assert 'id="asset-q"' in html and 'id="asset-kind"' in html and 'id="asset-next"' in html
+    assert "URLSearchParams" in html and 'params.set("limit"' in html and "bindAssetList" in html
 
     status, body, headers = _raw(web, "HEAD", "/")
     assert status == 200 and body == b""
@@ -155,7 +158,7 @@ def test_repo_info(web, repo):
     status, info, headers = _call(web, "/api/repo")
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert info["service"] == "zcwt-web" and info["version"] == "0.4"
+    assert info["service"] == "zcwt-web" and info["version"] == "0.5"
     assert info["repo"] == "repo"
     assert info["head"] == repo.head()
     assert info["branch"] == repo.branch()
@@ -212,6 +215,90 @@ def test_assets_list(web, repo):
     assert status == 200 and [item["id"] for item in old["assets"]] == ["cyl-001"]
     status, err, _ = _call(web, "/api/assets?rev=HEAD~9")
     assert status == 400 and err["error"] == "unknown_rev"
+
+
+def test_assets_pagination_and_search(repo, web):
+    """资产列表：q 按 id 子串搜索（不区分大小写）、kind / type 过滤、limit / offset 分页与参数校验。"""
+    for i in range(12):
+        repo.commit_content(f"item-{i:02d}", f"line {i}\n".encode("utf-8"), "text", f"feat: 条目 {i}")
+    repo.commit_content("shot-001", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image", "feat: 截图")
+    all_ids = repo.assets()
+    assert len(all_ids) == 16 and all_ids == sorted(all_ids)
+
+    # 缺省：全部返回（≤100 条），并带分页元数据
+    status, data, _ = _call(web, "/api/assets")
+    assert status == 200 and data["rev"] == "HEAD"
+    assert [item["id"] for item in data["assets"]] == all_ids
+    assert data["total"] == 16 and data["limit"] == 100 and data["offset"] == 0 and data["has_more"] is False
+    assert data["query"] == {"q": None, "kind": None, "type": None}
+
+    # limit / offset 分页：total 是过滤后的总数，has_more 表示后面还有
+    status, data, _ = _call(web, "/api/assets?limit=5&offset=5")
+    assert status == 200 and [item["id"] for item in data["assets"]] == all_ids[5:10]
+    assert data["total"] == 16 and data["limit"] == 5 and data["offset"] == 5 and data["has_more"] is True
+    status, data, _ = _call(web, "/api/assets?limit=5&offset=15")
+    assert [item["id"] for item in data["assets"]] == all_ids[15:] and data["has_more"] is False
+    status, data, _ = _call(web, "/api/assets?limit=5&offset=99")
+    assert status == 200 and data["assets"] == [] and data["total"] == 16 and data["offset"] == 99
+    assert data["has_more"] is False
+    # 分页元数据不影响资产摘要字段
+    status, data, _ = _call(web, "/api/assets?limit=1")
+    assert set(data["assets"][0]) == {"id", "kind", "type", "oid", "size"}
+
+    # q：id 子串，不区分大小写；total 是过滤后的总数
+    status, data, _ = _call(web, "/api/assets?q=ITEM-0")
+    assert [item["id"] for item in data["assets"]] == [f"item-{i:02d}" for i in range(10)]
+    assert data["total"] == 10 and data["has_more"] is False and data["query"]["q"] == "ITEM-0"
+    status, data, _ = _call(web, "/api/assets?q=item-1")
+    assert [item["id"] for item in data["assets"]] == ["item-10", "item-11"]
+    status, data, _ = _call(web, "/api/assets?q=item-&limit=4&offset=4")
+    assert [item["id"] for item in data["assets"]] == ["item-04", "item-05", "item-06", "item-07"]
+    assert data["total"] == 12 and data["has_more"] is True
+    status, data, _ = _call(web, "/api/assets?q=item-&limit=4&offset=8")
+    assert [item["id"] for item in data["assets"]] == ["item-08", "item-09", "item-10", "item-11"]
+    assert data["total"] == 12 and data["has_more"] is False and data["offset"] == 8
+    status, data, _ = _call(web, "/api/assets?q=zzz")
+    assert status == 200 and data["assets"] == [] and data["total"] == 0 and data["has_more"] is False
+    # 前后空白会被去掉；URL 编码的搜索词可用；空 q 等同不搜索
+    status, data, _ = _call(web, "/api/assets?q=%20item-11%20")
+    assert [item["id"] for item in data["assets"]] == ["item-11"] and data["query"]["q"] == "item-11"
+    status, data, _ = _call(web, "/api/assets?q=%20%20")
+    assert data["total"] == 16 and data["query"]["q"] is None
+
+    # kind / type 过滤（type 只对内容资产有意义，配方资产 type 为 null）
+    status, data, _ = _call(web, "/api/assets?kind=recipe")
+    assert [item["id"] for item in data["assets"]] == ["cyl-001"] and data["total"] == 1
+    status, data, _ = _call(web, "/api/assets?kind=content&type=image")
+    assert [item["id"] for item in data["assets"]] == ["shot-001"] and data["total"] == 1
+    status, data, _ = _call(web, "/api/assets?type=text&q=item-1")
+    assert [item["id"] for item in data["assets"]] == ["item-10", "item-11"]
+    assert data["query"] == {"q": "item-1", "kind": None, "type": "text"}
+    status, data, _ = _call(web, "/api/assets?kind=recipe&type=image")
+    assert data["assets"] == [] and data["total"] == 0
+    status, data, _ = _call(web, "/api/assets?kind=content&limit=2&offset=2")
+    content_ids = [asset_id for asset_id in all_ids if asset_id != "cyl-001"]
+    assert [item["id"] for item in data["assets"]] == content_ids[2:4]
+    assert data["total"] == len(content_ids) == 15
+
+    # 旧版本同样可分页搜索
+    status, data, _ = _call(web, "/api/assets?rev=HEAD~1&q=paper")
+    assert status == 200 and data["rev"] == "HEAD~1"
+    assert [item["id"] for item in data["assets"]] == ["paper-001"] and data["total"] == 1
+
+    # 参数校验：越界 / 非整数 / 未知 kind / 过长的 q → 400 invalid_request
+    for bad in ("limit=0", "limit=501", "limit=abc", "offset=-1", "offset=x", "kind=bogus"):
+        status, err, _ = _call(web, f"/api/assets?{bad}")
+        assert status == 400 and err["error"] == "invalid_request", bad
+    status, err, _ = _call(web, "/api/assets?q=" + "a" * 129)
+    assert status == 400 and err["error"] == "invalid_request"
+    status, data, _ = _call(web, "/api/assets?q=" + "a" * 128)
+    assert status == 200 and data["assets"] == [] and data["total"] == 0
+
+    # HEAD 同样带分页元数据但不写响应体；POST 仍 405
+    status, body, headers = _raw(web, "HEAD", "/api/assets?limit=2")
+    assert status == 200 and body == b"" and int(headers["Content-Length"]) > 0
+    status, err, headers = _call(web, "/api/assets?limit=2", method="POST")
+    assert status == 405 and headers["Allow"] == "GET, HEAD"
 
 
 def test_asset_detail(web, repo):
@@ -569,7 +656,15 @@ def test_empty_repo(workdir):
         status, info, _ = _call(srv, "/api/repo")
         assert status == 200 and info["head"] is None and info["assets"] == 0
         status, data, _ = _call(srv, "/api/assets")
-        assert status == 200 and data == {"rev": "HEAD", "assets": []}
+        assert status == 200 and data == {
+            "rev": "HEAD",
+            "assets": [],
+            "total": 0,
+            "limit": 100,
+            "offset": 0,
+            "has_more": False,
+            "query": {"q": None, "kind": None, "type": None},
+        }
         for path in (
             "/api/assets/ghost",
             "/api/assets/ghost/log",

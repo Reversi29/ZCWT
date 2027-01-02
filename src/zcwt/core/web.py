@@ -11,7 +11,8 @@
     GET /api/me                              当前身份：操作者、角色、权限、能否写
     GET /api/repo                            仓库概况：名称、分支、HEAD、资产数、协调服务、鉴权要求、默认操作者
     GET /api/types                           类型注册表：id / parent / 生效 mode / facets / merge
-    GET /api/assets[?rev=HEAD]               资产列表：id / kind / type / oid / size
+    GET /api/assets[?rev=&q=&kind=&type=&limit=&offset=]  资产列表：id / kind / type / oid / size；
+                                             q 按 id 子串（不区分大小写）搜索，kind / type 过滤，limit（缺省 100，最多 500）/ offset 分页
     GET /api/assets/<id>[?rev=HEAD]          资产详情：kind、指针、meta、配方（recipe 资产）
     GET /api/assets/<id>/log[?limit=20]      该资产的提交历史
     GET /api/assets/<id>/diff[?from=&to=]    语义 diff；from 缺省为上一个改动该资产的提交
@@ -82,12 +83,15 @@ from zcwt.core.users import USERS_FILE, USERS_ENV, UserStore, UserStoreError, lo
 from zcwt.ir.validate import ValidationError
 from zcwt.sdk.driver import DriverError
 
-API_VERSION = "0.4"
+API_VERSION = "0.5"
 DEFAULT_PORT = 8788
 WRITE_TOKEN_ENV = "ZCWT_WEB_WRITE_TOKEN"
 MAX_UPLOAD_BYTES = 64 << 20  # 内容上传请求体默认上限（64 MiB）
 _PREVIEW_DEFAULT_BYTES = 65536  # /preview 文本默认最多返回 64 KiB
 _PREVIEW_MAX_BYTES = 1 << 20  # /preview 文本上限 1 MiB
+_ASSETS_DEFAULT_LIMIT = 100  # 资产列表每页条数缺省值
+_ASSETS_MAX_LIMIT = 500  # 资产列表每页条数上限
+_ASSETS_MAX_QUERY = 128  # 搜索词 q 的最大字符数
 # 允许以内联方式返回（浏览器直接渲染）的 MIME；其余一律按附件下载
 _INLINE_MIMES = frozenset(
     {
@@ -156,6 +160,11 @@ main{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;max-width:1
 .err{color:var(--bad);white-space:pre-wrap}
 .ok{color:var(--ok)}
 .list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.searchrow{display:flex;gap:6px;margin-bottom:8px}
+.searchrow input{flex:1;min-width:0}
+.pager{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--muted)}
+.pager button:disabled{opacity:.45;cursor:default}
+.pager button:disabled:hover{border-color:var(--border)}
 button.asset{display:flex;flex-direction:column;align-items:flex-start;width:100%;text-align:left;padding:6px 8px}
 button.asset.active{border-color:var(--accent);background:rgba(47,111,235,.12)}
 button.asset .name{font-weight:600;word-break:break-all}
@@ -224,7 +233,23 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 </div>
 <main>
   <div>
-    <section class="panel"><h2>资产</h2><ul class="list" id="assets"></ul></section>
+    <section class="panel">
+      <h2>资产</h2>
+      <div class="searchrow">
+        <input id="asset-q" type="search" placeholder="按 id 搜索（不区分大小写）" autocomplete="off">
+        <select id="asset-kind">
+          <option value="">全部</option>
+          <option value="recipe">配方</option>
+          <option value="content">内容</option>
+        </select>
+      </div>
+      <ul class="list" id="assets"></ul>
+      <div class="pager">
+        <button id="asset-prev" disabled>上一页</button>
+        <span id="asset-page"></span>
+        <button id="asset-next" disabled>下一页</button>
+      </div>
+    </section>
     <section class="panel">
       <h2>提交资产</h2>
       <div class="form">
@@ -259,6 +284,9 @@ let currentReview = null;
 let userMode = false;   // 服务端启用了每用户登录令牌（/api/auth 的 user_tokens）
 let me = null;          // /api/me 的当前身份
 let previewUrl = null;  // 当前预览的 object URL（切换资产时释放）
+const ASSET_PAGE = 50;  // 左侧资产列表每页条数
+const assetView = { q: "", kind: "", offset: 0, total: 0 };  // 资产列表的搜索 / 过滤 / 分页状态
+let assetQueryTimer = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -406,12 +434,32 @@ async function loadTypes() {
   } catch (err) { /* 401 时设置栏已弹出，保存令牌后重新加载 */ }
 }
 
+function assetListQuery() {
+  // 服务端分页 + 搜索：q 按 id 子串（不区分大小写），kind 过滤配方 / 内容
+  const params = new URLSearchParams();
+  params.set("limit", String(ASSET_PAGE));
+  params.set("offset", String(assetView.offset));
+  if (assetView.q) params.set("q", assetView.q);
+  if (assetView.kind) params.set("kind", assetView.kind);
+  return "/api/assets?" + params.toString();
+}
+
 async function loadAssets() {
   const ul = $("assets");
   ul.replaceChildren();
   try {
-    const data = await api("/api/assets");
-    if (!data.assets.length) { ul.append(el("li", { class: "muted" }, "（暂无资产）")); return; }
+    const data = await api(assetListQuery());
+    assetView.total = data.total;
+    $("asset-page").textContent = data.total
+      ? "第 " + (data.offset + 1) + "–" + (data.offset + data.assets.length) + " 条 / 共 " + data.total + " 条"
+      : "共 0 条";
+    $("asset-prev").disabled = data.offset <= 0;
+    $("asset-next").disabled = !data.has_more;
+    if (!data.assets.length) {
+      const filtered = data.query && (data.query.q || data.query.kind || data.query.type);
+      ul.append(el("li", { class: "muted" }, filtered ? "（没有匹配的资产）" : "（暂无资产）"));
+      return;
+    }
     for (const item of data.assets) {
       const label = item.kind === "recipe" ? "recipe" : (item.type || "content") + " · " + item.size + " B";
       ul.append(el("li", {},
@@ -422,6 +470,32 @@ async function loadAssets() {
   } catch (err) {
     ul.append(el("li", { class: "err" }, err.message));
   }
+}
+
+function bindAssetList() {
+  const q = $("asset-q");
+  q.addEventListener("input", () => {
+    // 输入停顿 200ms 再查，避免每敲一个字就发一次请求；条件变化后回到第一页
+    clearTimeout(assetQueryTimer);
+    assetQueryTimer = setTimeout(() => {
+      assetView.q = q.value.trim();
+      assetView.offset = 0;
+      loadAssets();
+    }, 200);
+  });
+  $("asset-kind").addEventListener("change", (ev) => {
+    assetView.kind = ev.target.value;
+    assetView.offset = 0;
+    loadAssets();
+  });
+  $("asset-prev").addEventListener("click", () => {
+    assetView.offset = Math.max(0, assetView.offset - ASSET_PAGE);
+    loadAssets();
+  });
+  $("asset-next").addEventListener("click", () => {
+    assetView.offset += ASSET_PAGE;
+    loadAssets();
+  });
 }
 
 async function loadLocks() {
@@ -998,6 +1072,7 @@ async function refreshAll() {
 }
 
 $("refresh").addEventListener("click", refreshAll);
+bindAssetList();
 $("settings-toggle").addEventListener("click", () => {
   const box = $("settings");
   if (box.hidden) showSettings(); else box.hidden = true;
@@ -1681,13 +1756,71 @@ class _WebHandler(BaseHTTPRequestHandler):
     def _list(self, head_only: bool) -> None:
         repo = self.state.repo
         rev = self._rev()
+        query = self._query()
+        q = (query.get("q") or [""])[0].strip()
+        kind = (query.get("kind") or [""])[0].strip()
+        type_id = (query.get("type") or [""])[0].strip()
+        if len(q) > _ASSETS_MAX_QUERY:
+            self._error(400, "invalid_request", f"q 不能超过 {_ASSETS_MAX_QUERY} 个字符", head_only=head_only)
+            return
+        if kind not in ("", "recipe", "content"):
+            self._error(400, "invalid_request", "kind 只能是 recipe 或 content", head_only=head_only)
+            return
+        limit = _ASSETS_DEFAULT_LIMIT
+        offset = 0
+        raw_limit = (query.get("limit") or [""])[0].strip()
+        raw_offset = (query.get("offset") or [""])[0].strip()
+        if raw_limit:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                limit = 0
+            if limit < 1 or limit > _ASSETS_MAX_LIMIT:
+                self._error(400, "invalid_request", f"limit 需为 1..{_ASSETS_MAX_LIMIT} 的整数", head_only=head_only)
+                return
+        if raw_offset:
+            try:
+                offset = int(raw_offset)
+            except ValueError:
+                offset = -1
+            if offset < 0:
+                self._error(400, "invalid_request", "offset 需为不小于 0 的整数", head_only=head_only)
+                return
         try:
             ids = repo.assets(rev)
-            items = [_brief(repo, asset_id, rev) for asset_id in ids]
+            needle = q.casefold()
+            if needle:
+                ids = [asset_id for asset_id in ids if needle in asset_id.casefold()]
+            if kind or type_id:
+                # 按 kind / type 过滤需要读每个候选的元数据，只能先取全量摘要再过滤
+                items = [_brief(repo, asset_id, rev) for asset_id in ids]
+                items = [
+                    item
+                    for item in items
+                    if (not kind or item["kind"] == kind) and (not type_id or item["type"] == type_id)
+                ]
+                total = len(items)
+                page = items[offset : offset + limit]
+            else:
+                # 无 kind / type 过滤：只为本页资产读指针与元数据
+                total = len(ids)
+                page = [_brief(repo, asset_id, rev) for asset_id in ids[offset : offset + limit]]
         except RepoError as exc:
             self._repo_error(exc, head_only)
             return
-        self._json(200, {"rev": rev, "assets": items}, head_only=head_only)
+        self._json(
+            200,
+            {
+                "rev": rev,
+                "assets": page,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": offset + len(page) < total,
+                "query": {"q": q or None, "kind": kind or None, "type": type_id or None},
+            },
+            head_only=head_only,
+        )
 
     def _detail(self, asset: str, head_only: bool) -> None:
         repo = self.state.repo

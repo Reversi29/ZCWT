@@ -181,6 +181,16 @@ def main() -> None:
                 print(f"  资产 {item['id']:<12} {kind:<8} {item['size']} 字节")
 
             status, log = _get(server.url + "/api/assets/cyl-001/log", token=READ_TOKEN)
+
+            # 资产列表：搜索（q 按 id 子串）与分页（limit / offset），kind 过滤
+            status, page = _get(server.url + "/api/assets?q=paper&limit=1&offset=0", token=READ_TOKEN)
+            print(f"搜索 q=paper（每页 1 条）：total={page['total']}  offset={page['offset']}  "
+                  f"has_more={page['has_more']}  本页 {[item['id'] for item in page['assets']]}")
+            status, page = _get(server.url + "/api/assets?kind=recipe", token=READ_TOKEN)
+            print(f"过滤 kind=recipe：total={page['total']}  {[item['id'] for item in page['assets']]}")
+            status, page = _get(server.url + "/api/assets?q=p&limit=1&offset=1", token=READ_TOKEN)
+            print(f"搜索 q=p（每页 1 条，第 2 页）：total={page['total']}  "
+                  f"本页 {[item['id'] for item in page['assets']]}")
             print("日志：", [c["message"] for c in log["commits"]])
 
             status, diff = _get(server.url + "/api/assets/cyl-001/diff", token=READ_TOKEN)

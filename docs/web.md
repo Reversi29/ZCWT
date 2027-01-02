@@ -9,7 +9,7 @@
 - 读接口只接受 `GET` / `HEAD`，写接口接受 `POST` / `PUT` / `DELETE`；写接口都走仓库 RBAC（见第 4 节）。
 - 鉴权支持两种凭证，可同时配置：**每用户登录令牌**（令牌与操作者绑定，见 1.2）与**共享令牌**（`--token` / `--write-token`，见 1.1）。
 - 默认只监听 `127.0.0.1:8788`；对外提供服务时请放在 TLS 反向代理之后。
-- 接口版本 `API_VERSION = "0.4"`（`/api/repo` 的 `version` 字段；0.3 新增 `/api/assets/<id>/preview` 与 `/content?inline=1`；0.4 起 `/preview` 增加 `pdf` 模式，`/content?inline=1` 识别 `application/pdf`）。
+- 接口版本 `API_VERSION = "0.5"`（`/api/repo` 的 `version` 字段；0.3 新增 `/api/assets/<id>/preview` 与 `/content?inline=1`；0.4 起 `/preview` 增加 `pdf` 模式，`/content?inline=1` 识别 `application/pdf`；0.5 起 `/api/assets` 支持 `q / kind / type / limit / offset` 与分页元数据）。
 
 ## 1. 启动
 
@@ -90,7 +90,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 | GET | `/api/me` | 当前身份：操作者、角色、权限、能否写 |
 | GET | `/api/repo` | 仓库概况：名称、分支、HEAD、资产数、协调服务、鉴权要求、默认操作者 |
 | GET | `/api/types` | 类型注册表：`id` / `parent` / 生效 `mode` / `facets` / `merge` |
-| GET | `/api/assets[?rev=HEAD]` | 资产列表：`id` / `kind` / `type` / `oid` / `size` |
+| GET | `/api/assets[?rev=HEAD&q=&kind=&type=&limit=&offset=]` | 资产列表：`id` / `kind` / `type` / `oid` / `size`；`q` 搜索、`kind` / `type` 过滤、`limit`（缺省 100，最多 500）/ `offset` 分页，附 `total` / `has_more` / `query` |
 | GET | `/api/assets/<id>[?rev=HEAD]` | 资产详情：`kind`、`pointer`、`meta`、`recipe` |
 | GET | `/api/assets/<id>/log[?limit=20]` | 该资产的提交历史（`limit` 1..200） |
 | GET | `/api/assets/<id>/diff[?from=&to=]` | 语义 diff；`from` 缺省为上一个改动该资产的提交 |
@@ -216,7 +216,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 ```json
 {
-  "service": "zcwt-web", "version": "0.4",
+  "service": "zcwt-web", "version": "0.5",
   "repo": "repo", "branch": "develop", "head": "<commit sha 或 null>",
   "assets": 3, "coord": null,
   "auth_required": false, "token_required": false, "write_token_required": false,
@@ -236,7 +236,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 }
 ```
 
-**`GET /api/assets?rev=HEAD`** —— 按 `id` 升序；只认带 `recipe.json` 或 `meta.json` 的 `assets/<id>/` 目录。
+**`GET /api/assets?rev=HEAD&q=&kind=&type=&limit=&offset=`** —— 按 `id` 升序；只认带 `recipe.json` 或 `meta.json` 的 `assets/<id>/` 目录。
 
 ```json
 {
@@ -244,9 +244,19 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   "assets": [
     {"id": "cyl-001", "kind": "recipe", "type": null, "oid": "sha256:…", "size": 120},
     {"id": "paper-001", "kind": "content", "type": "text", "oid": "sha256:…", "size": 20}
-  ]
+  ],
+  "total": 2, "limit": 100, "offset": 0, "has_more": false,
+  "query": {"q": null, "kind": null, "type": null}
 }
 ```
+
+- **搜索 `q`**：资产 `id` 的子串匹配，不区分大小写（`casefold`）；前后空白去掉，空串等同不搜索；最长 128 个字符。不搜类型、不搜内容。
+- **过滤 `kind`**：`recipe` 或 `content`；**过滤 `type`**：内容资产的类型 id（精确匹配，配方资产 `type` 为 `null`，带 `type` 时不会命中）。两者可同时给。
+- **分页 `limit` / `offset`**：`limit` 缺省 100、允许 1..500；`offset` 缺省 0、不小于 0。先过滤后分页，`total` 是过滤后的总数，`assets` 只是本页；
+  `has_more = offset + len(assets) < total`。`offset` 超过总数时 `assets` 为空、`total` 不变。
+- `query` 回显生效的搜索 / 过滤条件（未给或为空白时为 `null`）。没有 `q` / `kind` / `type` 时只为本页资产读指针与元数据（不为整份列表逐个起 `git`）；有 `kind` / `type` 过滤时需要先取全部候选的摘要再过滤。
+- 不兼容旧调用的地方只有一处：`assets` 不再保证是整份列表，缺省最多 100 条；需要全部时请翻页或加大 `limit`。
+- 非法参数（`limit` 越界 / 非整数、`offset` 为负 / 非整数、未知 `kind`、`q` 过长）→ 400 `invalid_request`；未知 `rev` → 400 `unknown_rev`。
 
 **`GET /api/assets/<id>`** —— 详情；`recipe` 资产带 `recipe`（完整 IR），内容资产带 `meta`（类型、facet、身份、血缘）。
 
@@ -387,7 +397,9 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   - **共享令牌**（`user_tokens: false`）：读取令牌、写入令牌、操作者，保存到 `localStorage`（键 `zcwt-web-token`、`zcwt-web-write-token`、`zcwt-web-actor`）；
     读取令牌 / 写入令牌任一为空且服务端要求时，或缺少独立写令牌时自动弹出；说明文字提示写操作优先用写入令牌；
 - 左栏：
-  - 资产列表（id + kind / type / 大小）；
+  - 资产列表（id + kind / type / 大小），服务端分页与搜索：
+    - 搜索框按 id 子串搜索（不区分大小写），输入停顿 200ms 后请求 `/api/assets?limit=50&offset=0&q=…`；旁边的下拉框按 `kind` 过滤（全部 / 配方 / 内容）；搜索或过滤条件变化时回到第一页；
+    - 每页 50 条；下方「上一页 / 下一页」与「第 a–b 条 / 共 N 条」（来自响应的 `offset` / `total` / `has_more`），没有下一页或已在第一页时按钮置灰；没有匹配时显示「（没有匹配的资产）」，无过滤且为空时显示「（暂无资产）」；
   - 「提交资产」：资产 id、方式（内容文件 / 配方 JSON）、类型下拉（来自 `/api/types`，显示 `id（mode · merge …）`）、提交说明、文件或配方 JSON、「提交」；
   - 锁表、审阅表（审阅 id 可点击打开详情）；
 - 右栏：
@@ -443,7 +455,8 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   共享令牌仍是共享口令（不与操作者绑定）；对外提供服务请放在 TLS 反向代理之后，并按需只发个人令牌。
 - `users.json` 与 `members.json` 是两套文件：前者只在本机 `.zcwt/`（不入库），后者入库决定角色；新环境需要重新 `zcwt user add`。
 - 上传内容整份读入内存再交给 `commit_content`（上限由 `--max-upload` 控制，缺省 64 MiB）；下载与校验是流式的。
-- 每次请求都会起 `git` 子进程读仓库；资产列表为整个版本的 `assets/`，没有分页与搜索。
+- 每次请求都会起 `git` 子进程读仓库；资产列表的搜索只在当前版本的全部资产 `id` 上做子串匹配（不分词、不搜类型与内容、没有索引），
+  带 `kind` / `type` 过滤时会为全部候选各读一次指针与元数据。
 - 语义 diff 与类型提取仍会把快照整份读入内存（与 CLI 一致）。
 - 配方资产校验与提交会真实重放（FreeCAD 配方需要 `freecadcmd`）；网页不能选择内核，按配方线索自动选。
 - 合并接口按当前 HEAD 合并 `theirs`，不创建分支，也不推送到远端；需要远端同步请继续用 CLI `push / pull`。
@@ -456,7 +469,7 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
 
 - `tests/test_users.py`：`UserStore`（空存储、添加 / 解析、摘要与 0600 权限、拒绝重名 / 短令牌 / 重复令牌 / 非法用户名、轮换与移除、热重载、文件改坏时保留上次快照）与 `zcwt user list/add/rotate/remove` 子命令。
 - `tests/test_stream.py`：流式校验（`put_stream` / `verify_blob` / `get_to_file` / `read_prefix`：整份与部分读取、取前 N 字节仍整份校验、清单或块缺失）。
-- `tests/test_web.py`：网页与路由、仓库概况、类型注册表、列表与详情、日志、diff（配方 / 内容 / 基线缺失）、
+- `tests/test_web.py`：网页与路由、仓库概况、类型注册表、列表与详情（含资产列表分页与搜索：`q` 子串不区分大小写、`kind` / `type` 过滤、`limit` / `offset` / `total` / `has_more` / `query`、旧版本分页、非法参数 400、`HEAD` 与 405）、日志、diff（配方 / 内容 / 基线缺失）、
   校验（内容篡改、内核与驱动失败）、内容下载（多块往返、HEAD、损坏、清单缺失）、
   预览（`_sniff_mime` 魔数识别与误判（含 `%PDF-`）、`/content?inline=1` 的 MIME / `inline` 处置 / CSP / 非媒体仍附件 / `inline=0`、`/preview` 文本全文与按字节截断 / 替换字符 / `max` 越界 / 大文本默认 64 KiB / `rev` 与缺失资产、
   `preview` 模式 `text / image / audio / video / pdf / none`、PDF 按魔数兜底与类型优先、长方体配方提交与预览、配方 `size`、清单缺失 404 与块篡改 500、`Allow` 与 `HEAD` 与鉴权）、
@@ -464,5 +477,5 @@ python3 -m zcwt.cli --coord http://127.0.0.1:8787 -C <repo> serve     # 锁与�
   `actor_mismatch`、RBAC 越权、提交作者、审阅人、与共享令牌并存、热重载、自动启用 / 显式路径 / 启动失败）、
   方法约束（405 + `Allow`）、写接口（加锁 / 解锁 / 单条查询、RBAC、审阅流程、提交内容 / 配方、合并各策略与冲突、操作者头、上传上限）、空仓库、CLI `serve`（含 `--users`）。
 - `tests/test_replay.py`：圆柱与长方体（`sketch.rectangle` + `feature.extrude`，`box_ir`）的重放、参数 `@name` 解析与非正尺寸报错。
-- `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口（含 PNG 图片与 PDF 的 `/preview` 与 `/content?inline=1` 内联 MIME、长方体配方的 `/preview`、文本预览与截断）与写接口
+- `scripts/demo_web.py`：起一个临时仓库与仓库服务（每用户令牌 + 共享只读 / 写令牌 + `members.json`），依次调用读接口（含资产列表搜索与分页 `?q=…&limit=2&offset=0`、PNG 图片与 PDF 的 `/preview` 与 `/content?inline=1` 内联 MIME、长方体配方的 `/preview`、文本预览与截断）与写接口
   （`/api/me` 各角色、共享只读令牌不能写、个人令牌加锁、冒充他人 403、viewer 越权 403、提交内容 / 配方、发起审阅 → 自批被拒 → 评论 → 批准、三路合并、解锁）并打印结果。
